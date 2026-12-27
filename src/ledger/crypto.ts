@@ -18,6 +18,7 @@ export function canonicalHeader(engram: Omit<Engram, "content" | "crypto" | "red
     schema_version: engram.schema_version,
     created_at: engram.created_at,
     author_role: engram.author_role,
+    shelf: engram.shelf ?? "kept",
     source_platform: engram.source_platform,
     source_conversation_id: engram.source_conversation_id,
     title: engram.title,

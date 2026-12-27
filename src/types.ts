@@ -1,5 +1,7 @@
 export type AuthorRole = "self" | "ai" | "other";
-export type SourcePlatform = "chatgpt" | "claude" | "gemini" | "local" | "memoria" | "manual";
+export type Shelf = "kept" | "saved";
+export type ShelfFilter = "kept" | "saved" | "all";
+export type SourcePlatform = "chatgpt" | "claude" | "gemini" | "local" | "memoria" | "manual" | "router" | "antigravity";
 export type SynapseRelation = "authored" | "provenance" | "inferred";
 export type RouterMode = "auto" | "local" | "off";
 export type PermissionTier = "read" | "suggest" | "write";
@@ -37,11 +39,14 @@ export interface EngramCrypto {
 
 export interface Engram {
   engram_id: string;
-  schema_version: "1.0.0";
+  schema_version: "1.0.0" | "1.1.0";
   created_at: string;
   author_role: AuthorRole;
+  shelf: Shelf;
   source_platform: SourcePlatform;
+  source_app?: string | null;
   source_conversation_id: string | null;
+  idempotency_key?: string | null;
   title: string;
   content: string | null;
   redacted: boolean;
@@ -134,6 +139,31 @@ export interface AuditEntry {
   allowed: boolean;
   reason: string;
   returned_ids: string[];
+}
+
+export interface SaveResearchInput {
+  user_prompt: string;
+  title: string;
+  research_body: string;
+  sources: string[];
+  project_slug?: string | null;
+  tags?: string[];
+  source_app: string;
+  idempotency_key: string;
+}
+
+export interface SessionTurnInput {
+  turn_index: number;
+  author_role: AuthorRole;
+  content: string;
+  occurred_at: string;
+}
+
+export interface IngestSessionInput {
+  session_id: string;
+  source_app: string;
+  project_slug?: string | null;
+  turns: SessionTurnInput[];
 }
 
 export interface CortexConfig {

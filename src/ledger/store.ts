@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AuthorRole, Engram, RedactionSummary, SourcePlatform, Synapse } from "../types.js";
+import type { AuthorRole, Engram, RedactionSummary, Shelf, SourcePlatform, Synapse } from "../types.js";
 import {
   GENESIS_PREV_HASH,
   computeEnvelopeHash,
@@ -19,8 +19,11 @@ export const PARTITION_FILES: Record<AuthorRole, string> = {
 
 export interface AppendEngramInput {
   author_role: AuthorRole;
+  shelf?: Shelf;
   source_platform: SourcePlatform;
+  source_app?: string | null;
   source_conversation_id?: string | null;
+  idempotency_key?: string | null;
   title: string;
   content: string;
   created_at?: string;
@@ -103,11 +106,14 @@ export class PartitionedLedger {
 
     const headerBase = {
       engram_id: engramId,
-      schema_version: "1.0.0" as const,
+      schema_version: "1.1.0" as const,
       created_at: createdAt,
       author_role: input.author_role,
+      shelf: (input.shelf ?? "kept") as Shelf,
       source_platform: input.source_platform,
+      source_app: input.source_app ?? null,
       source_conversation_id: input.source_conversation_id ?? null,
+      idempotency_key: input.idempotency_key ?? null,
       title: input.title,
       private: Boolean(input.private),
       pasted_mixed: pastedMixed,

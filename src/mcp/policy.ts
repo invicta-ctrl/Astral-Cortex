@@ -2,14 +2,18 @@ import type {
   AuthorRole,
   CortexConfig,
   FolioSection,
+  IngestSessionInput,
   IpcCommand,
   IpcEnvelope,
   PermissionTier,
   Proposal,
+  SaveResearchInput,
+  ShelfFilter,
   SynapseRelation,
 } from "../types.js";
 import type { PartitionedLedger } from "../ledger/store.js";
 import type { CortexIndex } from "../index/sqlite.js";
+import type { CortexEngine } from "../engine.js";
 import { makeProposalId } from "../ledger/ulid.js";
 import { renderFolioMarkdown, verifyFolioCitations } from "../folio/folio.js";
 
@@ -38,14 +42,20 @@ export class McpPolicyService {
     private readonly config: CortexConfig,
     private readonly ledger: PartitionedLedger,
     private readonly index: CortexIndex,
+    private readonly engine?: CortexEngine,
   ) {}
 
   getIpcLog(): IpcEnvelope[] {
     return [...this.ipcLog];
   }
 
-  private guard(ctx: ClientContext, requiredTier: PermissionTier, target: string): PolicyResponse | null {
-    if (this.index.getReadingOff()) {
+  private guard(
+    ctx: ClientContext,
+    requiredTier: PermissionTier,
+    target: string,
+    mode: "read" | "write" = "read",
+  ): PolicyResponse | null {
+    if (mode === "read" && this.index.getReadingOff()) {
       this.index.logAudit({
         timestamp: new Date().toISOString(),
         client_id: ctx.client_id,
@@ -59,6 +69,23 @@ export class McpPolicyService {
         ok: false,
         error: "READING_OFF",
         message: "Cortex reading is globally disabled (fail-closed kill switch active).",
+      };
+    }
+
+    if (mode === "write" && this.index.getWritingOff()) {
+      this.index.logAudit({
+        timestamp: new Date().toISOString(),
+        client_id: ctx.client_id,
+        tier: ctx.tier,
+        tool_or_resource: target,
+        allowed: false,
+        reason: "WRITING_OFF",
+        returned_ids: [],
+      });
+      return {
+        ok: false,
+        error: "WRITING_OFF",
+        message: "Cortex writing is globally disabled (fail-closed kill switch active).",
       };
     }
 
@@ -97,9 +124,9 @@ export class McpPolicyService {
   // --- Group 1: Search & Retrieve (read) ---
   search(
     ctx: ClientContext,
-    args: { query: string; author_role?: AuthorRole; project_slug?: string; from?: string; to?: string; limit?: number },
+    args: { query: string; author_role?: AuthorRole; shelf?: ShelfFilter; project_slug?: string; from?: string; to?: string; limit?: number },
   ): PolicyResponse {
-    const denied = this.guard(ctx, "read", "cortex_search");
+    const denied = this.guard(ctx, "read", "cortex_search", "read");
     if (denied) return denied;
     const hits = this.index.search(args);
     this.recordAllow(ctx, "cortex_search", hits.map((h) => h.engram_id));
@@ -164,20 +191,42 @@ export class McpPolicyService {
     return { ok: true, data: env };
   }
 
-  spineSnapshot(ctx: ClientContext, limit = 100): PolicyResponse {
-    const denied = this.guard(ctx, "suggest", "cortex_spine_snapshot");
+  spineSnapshot(ctx: ClientContext, limit = 100, shelf: ShelfFilter = "kept"): PolicyResponse {
+    const denied = this.guard(ctx, "suggest", "cortex_spine_snapshot", "read");
     if (denied) return denied;
-    const snap = this.index.getSpineSnapshot(limit);
+    const snap = this.index.getSpineSnapshot(limit, shelf);
     this.recordAllow(ctx, "cortex_spine_snapshot", snap.nodes.map((n) => n.engram_id));
     return { ok: true, data: snap };
   }
 
-  // --- Group 4: Bi-Directional HITL Gated Writes (write — NEVER mutates ledger/vault directly) ---
+  // --- Group 4: Append-Only Captures (Scenario A & B) + HITL Gated Proposals ---
+  saveResearch(ctx: ClientContext, input: SaveResearchInput): PolicyResponse {
+    const denied = this.guard(ctx, "write", "cortex_save_research", "write");
+    if (denied) return denied;
+    if (!this.engine) {
+      return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
+    }
+    const res = this.engine.saveResearch(input, ctx.client_id);
+    this.recordAllow(ctx, "cortex_save_research", [res.self_engram_id, res.ai_engram_id]);
+    return { ok: true, data: res };
+  }
+
+  ingestSession(ctx: ClientContext, input: IngestSessionInput): PolicyResponse {
+    const denied = this.guard(ctx, "write", "cortex_ingest_session", "write");
+    if (denied) return denied;
+    if (!this.engine) {
+      return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
+    }
+    const res = this.engine.ingestSession(input);
+    this.recordAllow(ctx, "cortex_ingest_session", res.ingested_ids);
+    return { ok: true, data: res };
+  }
+
   proposeEngram(
     ctx: ClientContext,
     payload: { title: string; content: string; author_role: AuthorRole; project_slug?: string; tags?: string[] },
   ): PolicyResponse {
-    const denied = this.guard(ctx, "write", "cortex_propose_engram");
+    const denied = this.guard(ctx, "write", "cortex_propose_engram", "write");
     if (denied) return denied;
     const proposal: Proposal = {
       proposal_id: makeProposalId(),
@@ -193,7 +242,7 @@ export class McpPolicyService {
   }
 
   proposeFolioUpdate(ctx: ClientContext, payload: { folio_id: string; sections: FolioSection[] }): PolicyResponse {
-    const denied = this.guard(ctx, "write", "cortex_propose_folio_update");
+    const denied = this.guard(ctx, "write", "cortex_propose_folio_update", "write");
     if (denied) return denied;
     const check = verifyFolioCitations(payload.sections, (id) => this.ledger.getById(id));
     if (!check.valid) {
@@ -239,6 +288,7 @@ export class McpPolicyService {
         status: "ok",
         router_mode: this.config.routerMode,
         reading_off: this.index.getReadingOff(),
+        writing_off: this.index.getWritingOff(),
         counts: this.index.getCounts(),
       };
       this.recordAllow(ctx, uri, []);

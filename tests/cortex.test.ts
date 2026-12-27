@@ -392,16 +392,40 @@ test("Gate 4.4: MCP fail-closed reading_off, privacy/redaction isolation, 3-tier
     const resMs = performance.now() - t0;
     assert.ok(resMs < 2000, `Expected cortex:// resources <2000ms, got ${resMs.toFixed(2)}ms`);
 
-    // 5. Global fail-closed reading_off kill switch blocks ALL tools & resources immediately
+    // 5. Global fail-closed reading_off & writing_off kill switches
     engine.index.setReadingOff(true);
     assert.equal(engine.policy.search(writeClient, { query: "needle" }).error, "READING_OFF");
-    assert.equal(engine.policy.proposeEngram(writeClient, { title: "a", content: "b", author_role: "self" }).error, "READING_OFF");
     assert.equal(engine.policy.readResource(readClient, "cortex://status").error, "READING_OFF");
+    engine.index.setReadingOff(false);
+
+    engine.index.setWritingOff(true);
+    assert.equal(engine.policy.proposeEngram(writeClient, { title: "a", content: "b", author_role: "self" }).error, "WRITING_OFF");
+    assert.equal(
+      engine.policy.saveResearch(writeClient, {
+        user_prompt: "q",
+        title: "t",
+        research_body: "b",
+        sources: [],
+        source_app: "router",
+        idempotency_key: "k-blocked",
+      }).error,
+      "WRITING_OFF",
+    );
+    assert.equal(
+      engine.policy.ingestSession(writeClient, {
+        session_id: "s-blocked",
+        source_app: "router",
+        turns: [{ turn_index: 0, author_role: "self", content: "hi", occurred_at: "2026-12-27T00:00:00Z" }],
+      }).error,
+      "WRITING_OFF",
+    );
+    engine.index.setWritingOff(false);
 
     // 6. agent_audit ("Given to Agents") recorded both allowed and denied calls
     const audits = engine.index.listAudit(50);
-    assert.ok(audits.length >= 10);
+    assert.ok(audits.length >= 12);
     assert.ok(audits.some((a) => !a.allowed && a.reason === "READING_OFF"));
+    assert.ok(audits.some((a) => !a.allowed && a.reason === "WRITING_OFF"));
     assert.ok(audits.some((a) => a.allowed && a.tool_or_resource === "cortex_search"));
 
     // 7. MCP Server object constructs cleanly
@@ -482,6 +506,161 @@ test("Gate 4.5: Living Folio citation verifier, self/ai section segregation, pro
     });
     const reloaded = engine.index.getFolio("fol_architecture");
     assert.equal(reloaded?.status, "stale");
+  } finally {
+    engine.close();
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test("Scenario A (cortex_save_research): secret scrub, self/ai split with provenance, kept shelf, stale Folio + staged Proposal", () => {
+  const env = makeTempEnv();
+  const engine = new CortexEngine({ homeDir: env.homeDir, vaultDir: env.vaultDir, routerMode: "off" });
+
+  try {
+    const seed = engine.append({
+      author_role: "self",
+      source_platform: "manual",
+      title: "Seed Note",
+      content: "Initial project note.",
+      project_slug: "quantum-sync",
+    });
+    const folio = engine.createFolio({
+      slug: "quantum-sync",
+      title: "Quantum Sync Architecture",
+      intent: "architecture",
+      project_slug: "quantum-sync",
+      sections: [
+        { id: "s1", heading: "Owner Notes", author_scope: "self", lines: [{ text: "Initial architecture.", citations: [seed.engram_id] }] },
+      ],
+    });
+    assert.ok(folio.export_path);
+    const folioBefore = readFileSync(folio.export_path, "utf8");
+
+    const plantedKey = "sk-proj-ScenarioASecretKey9876543210ABCDE";
+    const writeClient = { client_id: "router-proxy", tier: "write" as const };
+    const res = engine.policy.saveResearch(writeClient, {
+      user_prompt: "Research CRDT sync tradeoffs for offline mobile clients.",
+      title: "CRDT Sync Tradeoffs",
+      research_body: `Automerge and Yjs offer strong offline convergence. Debug key: ${plantedKey}`,
+      sources: ["https://automerge.org/docs/", "https://docs.yjs.dev/"],
+      project_slug: "quantum-sync",
+      tags: ["crdt", "offline"],
+      source_app: "astral-router",
+      idempotency_key: "res-crdt-001",
+    });
+
+    assert.equal(res.ok, true);
+    const data = res.data as {
+      deduplicated: boolean;
+      self_engram_id: string;
+      ai_engram_id: string;
+      secrets_scrubbed: number;
+      stale_folios: number;
+      proposal: { proposal_id: string; status: string };
+    };
+    assert.equal(data.deduplicated, false);
+    assert.ok(data.secrets_scrubbed >= 1);
+    assert.equal(data.proposal.status, "pending");
+
+    // Verify self prompt in engrams_self.ndjson and ai research in engrams_ai.ndjson
+    const selfItems = engine.ledger.readPartition("self");
+    const aiItems = engine.ledger.readPartition("ai");
+    const selfRec = selfItems.find((e) => e.engram_id === data.self_engram_id);
+    const aiRec = aiItems.find((e) => e.engram_id === data.ai_engram_id);
+    assert.ok(selfRec && selfRec.shelf === "kept");
+    assert.ok(aiRec && aiRec.shelf === "kept");
+    assert.equal(aiRec.synapses[0]?.target_id, selfRec.engram_id);
+    assert.equal(aiRec.synapses[0]?.relation, "provenance");
+
+    // Zero secret bytes on disk
+    const aiRaw = readFileSync(join(engine.config.ledgerDir, PARTITION_FILES.ai), "utf8");
+    assert.equal(aiRaw.includes(plantedKey), false);
+    assert.equal(readFileSync(engine.config.dbPath).includes(Buffer.from(plantedKey, "utf8")), false);
+
+    // Matching Folio flipped to stale, but its .md file was NOT mutated directly
+    assert.equal(engine.index.getFolio("fol_quantum-sync")?.status, "stale");
+    assert.equal(readFileSync(folio.export_path, "utf8"), folioBefore);
+
+    // Immediately searchable via cortex_search
+    const searchRes = engine.policy.search(writeClient, { query: "Automerge CRDT convergence" });
+    assert.equal(searchRes.ok, true);
+    const hits = (searchRes.data as { hits: Array<{ engram_id: string; shelf: string }> }).hits;
+    assert.ok(hits.some((h) => h.engram_id === data.ai_engram_id && h.shelf === "kept"));
+
+    // Idempotent replay does not duplicate
+    const replay = engine.policy.saveResearch(writeClient, {
+      user_prompt: "Research CRDT sync tradeoffs for offline mobile clients.",
+      title: "CRDT Sync Tradeoffs",
+      research_body: `Automerge and Yjs offer strong offline convergence. Debug key: ${plantedKey}`,
+      sources: ["https://automerge.org/docs/"],
+      project_slug: "quantum-sync",
+      source_app: "astral-router",
+      idempotency_key: "res-crdt-001",
+    });
+    assert.equal((replay.data as { deduplicated: boolean }).deduplicated, true);
+  } finally {
+    engine.close();
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test("Scenario B (cortex_ingest_session): idempotent deduplication, saved shelf, searchable, excluded from default 3D spine", () => {
+  const env = makeTempEnv();
+  const engine = new CortexEngine({ homeDir: env.homeDir, vaultDir: env.vaultDir, routerMode: "off" });
+
+  try {
+    const keptEng = engine.append({
+      author_role: "self",
+      shelf: "kept",
+      source_platform: "manual",
+      title: "Pinned Brainstem Anchor",
+      content: "Explicit kept memory on the 3D brainstem.",
+    });
+
+    const writeClient = { client_id: "router-auto-hook", tier: "write" as const };
+    const sessionPayload = {
+      session_id: "sess-xyz-900",
+      source_app: "astral-router",
+      project_slug: "astral-cortex",
+      turns: [
+        { turn_index: 0, author_role: "self" as const, content: "How does SQLite WAL mode behave on Windows?", occurred_at: "2026-12-27T10:00:00Z" },
+        { turn_index: 1, author_role: "ai" as const, content: "WAL mode allows concurrent readers with a single writer.", occurred_at: "2026-12-27T10:00:05Z" },
+      ],
+    };
+
+    const first = engine.policy.ingestSession(writeClient, sessionPayload);
+    assert.equal(first.ok, true);
+    const d1 = first.data as { shelf: string; ingested_ids: string[]; skipped_duplicates: number };
+    assert.equal(d1.shelf, "saved");
+    assert.equal(d1.ingested_ids.length, 2);
+    assert.equal(d1.skipped_duplicates, 0);
+
+    // Replay with overlapping turns + 1 new turn -> zero duplicates for turns 0 and 1
+    const second = engine.policy.ingestSession(writeClient, {
+      ...sessionPayload,
+      turns: [
+        ...sessionPayload.turns,
+        { turn_index: 2, author_role: "other" as const, content: "Tool output: WAL enabled.", occurred_at: "2026-12-27T10:00:10Z" },
+      ],
+    });
+    assert.equal(second.ok, true);
+    const d2 = second.data as { ingested_ids: string[]; skipped_duplicates: number };
+    assert.equal(d2.skipped_duplicates, 2);
+    assert.equal(d2.ingested_ids.length, 1);
+
+    // Searchable across all shelves by default
+    const hits = (engine.policy.search(writeClient, { query: "WAL concurrent readers" }).data as { hits: Array<{ shelf: string; engram_id: string }> }).hits;
+    assert.equal(hits.length, 3);
+    assert.equal(hits.every((h) => h.shelf === "saved"), true);
+    assert.equal(hits[0].engram_id, d1.ingested_ids[1], "Best BM25 hit should be the turn matching all 3 terms");
+
+    // Default cortex_spine_snapshot (shelf="kept") MUST exclude auto-ingested `saved` turns
+    const spineDefault = engine.policy.spineSnapshot(writeClient).data as { nodes: Array<{ engram_id: string }> };
+    assert.deepEqual(spineDefault.nodes.map((n) => n.engram_id), [keptEng.engram_id]);
+
+    // Explicit shelf="all" includes both kept and saved
+    const spineAll = engine.policy.spineSnapshot(writeClient, 100, "all").data as { nodes: Array<{ engram_id: string }> };
+    assert.equal(spineAll.nodes.length, 4);
   } finally {
     engine.close();
     rmSync(env.root, { recursive: true, force: true });

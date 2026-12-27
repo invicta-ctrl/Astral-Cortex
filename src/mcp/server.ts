@@ -23,10 +23,11 @@ export function createCortexMcpServer(
   // Group 1: Search & Retrieve
   server.tool(
     "cortex_search",
-    "Zero-AI FTS5 BM25 search across non-private, non-redacted Engrams (title 5x, self 1.3x).",
+    "Zero-AI FTS5 BM25 search across non-private, non-redacted Engrams (title 5x, self 1.3x, kept 1.15x).",
     {
       query: z.string().min(1),
       author_role: z.enum(["self", "ai", "other"]).optional(),
+      shelf: z.enum(["kept", "saved", "all"]).optional(),
       project_slug: z.string().optional(),
       from: z.string().optional(),
       to: z.string().optional(),
@@ -80,12 +81,49 @@ export function createCortexMcpServer(
 
   server.tool(
     "cortex_spine_snapshot",
-    "Return chronological neural spine nodes and typed synapse edges for Memoria 3D rendering.",
-    { limit: z.number().int().min(1).max(500).optional() },
-    async ({ limit }) => toToolResult(policy.spineSnapshot(defaultClient, limit ?? 100)),
+    "Return chronological neural spine nodes and typed synapse edges for Memoria 3D rendering (defaults to shelf='kept').",
+    {
+      shelf: z.enum(["kept", "saved", "all"]).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+    },
+    async ({ shelf, limit }) => toToolResult(policy.spineSnapshot(defaultClient, limit ?? 100, shelf ?? "kept")),
   );
 
-  // Group 4: Bi-Directional HITL Gated Writes (staged Proposals only)
+  // Group 4: Scenario A & B Append-Only Captures + HITL Gated Proposals
+  server.tool(
+    "cortex_save_research",
+    "Scenario A: Atomically scrub secrets, split user_prompt (self) and research_body+sources (ai) with provenance synapse onto shelf='kept', index in FTS5, mark matching Folios stale, and stage a cited HITL Folio update Proposal.",
+    {
+      user_prompt: z.string().min(1),
+      title: z.string().min(1),
+      research_body: z.string().min(1),
+      sources: z.array(z.string()).default([]),
+      project_slug: z.string().optional(),
+      tags: z.array(z.string()).optional(),
+      source_app: z.string().min(1),
+      idempotency_key: z.string().min(1),
+    },
+    async (args) => toToolResult(policy.saveResearch(defaultClient, args)),
+  );
+
+  server.tool(
+    "cortex_ingest_session",
+    "Scenario B: Idempotently ingest session turns onto shelf='saved' partitioned strictly by author_role, scrubbing secrets before disk write.",
+    {
+      session_id: z.string().min(1),
+      source_app: z.string().min(1),
+      project_slug: z.string().optional(),
+      turns: z.array(
+        z.object({
+          turn_index: z.number().int().min(0),
+          author_role: z.enum(["self", "ai", "other"]),
+          content: z.string().min(1),
+          occurred_at: z.string().min(1),
+        }),
+      ),
+    },
+    async (args) => toToolResult(policy.ingestSession(defaultClient, args)),
+  );
   server.tool(
     "cortex_propose_engram",
     "Stage a new Engram Proposal for HITL owner approval (never mutates ledger directly).",

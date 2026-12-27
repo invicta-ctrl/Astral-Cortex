@@ -10,6 +10,8 @@ import type {
   GraphNode,
   PermissionTier,
   Proposal,
+  Shelf,
+  ShelfFilter,
   SynapseRelation,
 } from "../types.js";
 import { cosineSimilarity, NullEmbeddingProvider, type EmbeddingProvider } from "./embeddings.js";
@@ -17,6 +19,7 @@ import { cosineSimilarity, NullEmbeddingProvider, type EmbeddingProvider } from 
 export interface SearchQuery {
   query: string;
   author_role?: AuthorRole;
+  shelf?: ShelfFilter;
   project_slug?: string;
   from?: string;
   to?: string;
@@ -28,6 +31,7 @@ export interface SearchHit {
   title: string;
   snippet: string;
   author_role: AuthorRole;
+  shelf: Shelf;
   source_platform: string;
   created_at: string;
   project_slug: string | null;
@@ -62,8 +66,11 @@ export class CortexIndex {
         engram_id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
         author_role TEXT NOT NULL CHECK (author_role IN ('self', 'ai', 'other')),
+        shelf TEXT NOT NULL DEFAULT 'kept' CHECK (shelf IN ('kept', 'saved')),
         source_platform TEXT NOT NULL,
+        source_app TEXT,
         source_conversation_id TEXT,
+        idempotency_key TEXT,
         title TEXT NOT NULL,
         content TEXT,
         redacted INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +87,8 @@ export class CortexIndex {
       CREATE INDEX IF NOT EXISTS idx_engrams_created_at ON engrams(created_at);
       CREATE INDEX IF NOT EXISTS idx_engrams_project_role ON engrams(project_slug, author_role, source_platform);
       CREATE INDEX IF NOT EXISTS idx_engrams_visibility ON engrams(private, redacted);
+      CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;
 
       CREATE VIRTUAL TABLE IF NOT EXISTS engrams_fts USING fts5(
         engram_id UNINDEXED,
@@ -141,19 +150,44 @@ export class CortexIndex {
         value TEXT NOT NULL
       );
     `);
+    this.ensureV11Columns();
+  }
+
+  private ensureV11Columns(): void {
+    const cols = this.db.prepare("PRAGMA table_info(engrams)").all() as Array<Record<string, unknown>>;
+    const names = new Set(cols.map((c) => String(c.name)));
+    if (!names.has("shelf")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN shelf TEXT NOT NULL DEFAULT 'kept' CHECK (shelf IN ('kept', 'saved'));");
+    }
+    if (!names.has("source_app")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN source_app TEXT;");
+    }
+    if (!names.has("idempotency_key")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN idempotency_key TEXT;");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;");
+  }
+
+  hasIdempotencyKey(key: string): string | null {
+    const row = this.db
+      .prepare("SELECT engram_id FROM engrams WHERE idempotency_key = ?")
+      .get(key) as Record<string, unknown> | undefined;
+    return row ? String(row.engram_id) : null;
   }
 
   indexEngram(engram: Engram): void {
     const upsert = this.db.prepare(`
       INSERT INTO engrams (
-        engram_id, created_at, author_role, source_platform, source_conversation_id,
-        title, content, redacted, private, pasted_mixed, word_count, tags_json,
-        project_slug, version_of, payload_hash, envelope_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        engram_id, created_at, author_role, shelf, source_platform, source_app,
+        source_conversation_id, idempotency_key, title, content, redacted, private,
+        pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(engram_id) DO UPDATE SET
         content = excluded.content,
         redacted = excluded.redacted,
         private = excluded.private,
+        shelf = excluded.shelf,
         tags_json = excluded.tags_json,
         project_slug = excluded.project_slug
     `);
@@ -162,8 +196,11 @@ export class CortexIndex {
       engram.engram_id,
       engram.created_at,
       engram.author_role,
+      engram.shelf ?? "kept",
       engram.source_platform,
+      engram.source_app ?? null,
       engram.source_conversation_id,
+      engram.idempotency_key ?? null,
       engram.title,
       engram.redacted ? null : engram.content,
       engram.redacted ? 1 : 0,
@@ -238,6 +275,10 @@ export class CortexIndex {
       conditions.push("e.author_role = ?");
       params.push(q.author_role);
     }
+    if (q.shelf && q.shelf !== "all") {
+      conditions.push("e.shelf = ?");
+      params.push(q.shelf);
+    }
     if (q.project_slug) {
       conditions.push("e.project_slug = ?");
       params.push(q.project_slug);
@@ -262,12 +303,14 @@ export class CortexIndex {
         e.title,
         COALESCE(substr(e.content, 1, 240), '') AS snippet,
         e.author_role,
+        e.shelf,
         e.source_platform,
         e.created_at,
         e.project_slug,
         e.pasted_mixed,
         (-bm25(engrams_fts, 0.0, 5.0, 1.0, 2.0) + 1.0) *
-          CASE WHEN e.author_role = 'self' AND e.pasted_mixed = 0 THEN 1.3 ELSE 1.0 END AS score
+          CASE WHEN e.author_role = 'self' AND e.pasted_mixed = 0 THEN 1.3 ELSE 1.0 END *
+          CASE WHEN e.shelf = 'kept' THEN 1.15 ELSE 1.0 END AS score
       FROM engrams_fts
       JOIN engrams e ON e.engram_id = engrams_fts.engram_id
       WHERE engrams_fts MATCH ?
@@ -282,6 +325,7 @@ export class CortexIndex {
       title: String(r.title),
       snippet: String(r.snippet),
       author_role: r.author_role as AuthorRole,
+      shelf: (r.shelf as Shelf) ?? "kept",
       source_platform: String(r.source_platform),
       created_at: String(r.created_at),
       project_slug: r.project_slug ? String(r.project_slug) : null,
@@ -374,16 +418,18 @@ export class CortexIndex {
     }));
   }
 
-  getSpineSnapshot(limit = 100): { nodes: GraphNode[]; edges: GraphEdge[] } {
+  getSpineSnapshot(limit = 100, shelf: ShelfFilter = "kept"): { nodes: GraphNode[]; edges: GraphEdge[] } {
+    const shelfClause = shelf === "all" ? "" : "AND shelf = ?";
+    const params: Array<string | number> = shelf === "all" ? [limit] : [shelf, limit];
     const rows = this.db
       .prepare(`
         SELECT engram_id, title, author_role, created_at, project_slug
         FROM engrams
-        WHERE private = 0 AND redacted = 0
+        WHERE private = 0 AND redacted = 0 ${shelfClause}
         ORDER BY created_at ASC
         LIMIT ?
       `)
-      .all(limit) as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
 
     const idSet = new Set(rows.map((r) => String(r.engram_id)));
     const nodes: GraphNode[] = rows.map((r, idx) => ({
@@ -528,6 +574,14 @@ export class CortexIndex {
 
   setReadingOff(off: boolean): void {
     this.setSetting("reading_off", off ? "true" : "false");
+  }
+
+  getWritingOff(): boolean {
+    return this.getSetting("writing_off") === "true";
+  }
+
+  setWritingOff(off: boolean): void {
+    this.setSetting("writing_off", off ? "true" : "false");
   }
 
   getCounts(): { total: number; public: number; private: number; redacted: number; folios: number; proposals: number } {
