@@ -74,7 +74,7 @@ export function createCortexMcpServer(
     "Emit a typed IPC command to Memoria 3D Neural Spine.",
     {
       command: z.enum(["focus_node", "highlight_path", "filter_author", "filter_time_range", "refresh_graph"]),
-      payload: z.record(z.unknown()),
+      payload: z.record(z.string(), z.unknown()),
     },
     async ({ command, payload }) => toToolResult(policy.uiCommand(defaultClient, command, payload)),
   );
