@@ -87,8 +87,6 @@ export class CortexIndex {
       CREATE INDEX IF NOT EXISTS idx_engrams_created_at ON engrams(created_at);
       CREATE INDEX IF NOT EXISTS idx_engrams_project_role ON engrams(project_slug, author_role, source_platform);
       CREATE INDEX IF NOT EXISTS idx_engrams_visibility ON engrams(private, redacted);
-      CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;
 
       CREATE VIRTUAL TABLE IF NOT EXISTS engrams_fts USING fts5(
         engram_id UNINDEXED,
