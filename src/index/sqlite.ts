@@ -12,6 +12,7 @@ import type {
   Proposal,
   Shelf,
   ShelfFilter,
+  SpineSnapshotResponse,
   SynapseRelation,
 } from "../types.js";
 import { cosineSimilarity, NullEmbeddingProvider, type EmbeddingProvider } from "./embeddings.js";
@@ -129,6 +130,8 @@ export class CortexIndex {
         action TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
         created_at TEXT NOT NULL,
+        decision_note TEXT,
+        decided_at TEXT,
         payload_json TEXT NOT NULL
       );
 
@@ -165,6 +168,15 @@ export class CortexIndex {
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;");
+
+    const pCols = this.db.prepare("PRAGMA table_info(proposals)").all() as Array<Record<string, unknown>>;
+    const pNames = new Set(pCols.map((c) => String(c.name)));
+    if (!pNames.has("decision_note")) {
+      this.db.exec("ALTER TABLE proposals ADD COLUMN decision_note TEXT;");
+    }
+    if (!pNames.has("decided_at")) {
+      this.db.exec("ALTER TABLE proposals ADD COLUMN decided_at TEXT;");
+    }
   }
 
   hasIdempotencyKey(key: string): string | null {
@@ -416,8 +428,13 @@ export class CortexIndex {
     }));
   }
 
-  getSpineSnapshot(limit = 100, shelf: ShelfFilter = "kept"): { nodes: GraphNode[]; edges: GraphEdge[] } {
+  getSpineSnapshot(limit = 100, shelf: ShelfFilter = "kept"): SpineSnapshotResponse {
     const shelfClause = shelf === "all" ? "" : "AND shelf = ?";
+    const countRow = (shelf === "all"
+      ? this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0").get()
+      : this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 AND shelf = ?").get(shelf)) as Record<string, unknown>;
+    const totalNodes = Number(countRow?.cnt ?? 0);
+
     const params: Array<string | number> = shelf === "all" ? [limit] : [shelf, limit];
     const rows = this.db
       .prepare(`
@@ -453,7 +470,15 @@ export class CortexIndex {
         weight: Number(e.weight),
       }));
 
-    return { nodes, edges };
+    return {
+      schema_version: "1.2.0",
+      shelf,
+      generated_at: new Date().toISOString(),
+      nodes,
+      edges,
+      total_nodes: totalNodes,
+      truncated: totalNodes > nodes.length,
+    };
   }
 
   // --- Folios ---
@@ -502,10 +527,47 @@ export class CortexIndex {
   saveProposal(p: Proposal): void {
     this.db
       .prepare(`
-        INSERT OR REPLACE INTO proposals (proposal_id, client_id, action, status, created_at, payload_json)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO proposals (proposal_id, client_id, action, status, created_at, decision_note, decided_at, payload_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(p.proposal_id, p.client_id, p.action, p.status, p.created_at, JSON.stringify(p.payload));
+      .run(
+        p.proposal_id,
+        p.client_id,
+        p.action,
+        p.status,
+        p.created_at,
+        p.decision_note ?? null,
+        p.decided_at ?? null,
+        JSON.stringify(p.payload),
+      );
+  }
+
+  getProposal(proposalId: string): Proposal | null {
+    const r = this.db.prepare("SELECT * FROM proposals WHERE proposal_id = ?").get(proposalId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      proposal_id: String(r.proposal_id),
+      client_id: String(r.client_id),
+      action: r.action as Proposal["action"],
+      status: r.status as Proposal["status"],
+      created_at: String(r.created_at),
+      decision_note: r.decision_note ? String(r.decision_note) : null,
+      decided_at: r.decided_at ? String(r.decided_at) : null,
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+    };
+  }
+
+  updateProposalStatus(proposalId: string, status: "approved" | "rejected", note?: string | null): Proposal {
+    const existing = this.getProposal(proposalId);
+    if (!existing) throw new Error(`Proposal not found: ${proposalId}`);
+    const updated: Proposal = {
+      ...existing,
+      status,
+      decision_note: note ?? null,
+      decided_at: new Date().toISOString(),
+    };
+    this.saveProposal(updated);
+    return updated;
   }
 
   listProposals(status?: "pending" | "approved" | "rejected"): Proposal[] {
@@ -518,6 +580,8 @@ export class CortexIndex {
       action: r.action as Proposal["action"],
       status: r.status as Proposal["status"],
       created_at: String(r.created_at),
+      decision_note: r.decision_note ? String(r.decision_note) : null,
+      decided_at: r.decided_at ? String(r.decided_at) : null,
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
     }));
   }

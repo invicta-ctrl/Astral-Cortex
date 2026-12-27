@@ -180,7 +180,7 @@ export class McpPolicyService {
     const denied = this.guard(ctx, "suggest", "cortex_ui_command");
     if (denied) return denied;
     const env: IpcEnvelope = {
-      ipc_version: "1.0.0",
+      ipc_version: "1.2.0",
       request_id: makeProposalId(),
       timestamp: new Date().toISOString(),
       command,

@@ -10,6 +10,7 @@ import { createAtRestCipher } from "../src/ledger/crypto.js";
 import { generateInclusionProof, verifyInclusionProof, verifyOtsFile } from "../src/proofs/merkle.js";
 import { classifyIntentDeterministic, verifyFolioCitations } from "../src/folio/folio.js";
 import { createCortexMcpServer } from "../src/mcp/server.js";
+import { handleIpcRequest } from "../src/ipc/server.js";
 
 function makeTempEnv() {
   const root = mkdtempSync(join(tmpdir(), "astral-cortex-test-"));
@@ -661,6 +662,94 @@ test("Scenario B (cortex_ingest_session): idempotent deduplication, saved shelf,
     // Explicit shelf="all" includes both kept and saved
     const spineAll = engine.policy.spineSnapshot(writeClient, 100, "all").data as { nodes: Array<{ engram_id: string }> };
     assert.equal(spineAll.nodes.length, 4);
+  } finally {
+    engine.close();
+    rmSync(env.root, { recursive: true, force: true });
+  }
+});
+
+test("Contract v1.2.0: cortex ipc owner-only proposal_approve/reject, MCP non-exposure, and exact SpineSnapshotResponse schema", () => {
+  const env = makeTempEnv();
+  const engine = new CortexEngine({ homeDir: env.homeDir, vaultDir: env.vaultDir, routerMode: "off" });
+
+  try {
+    const writeClient = { client_id: "agent-client", tier: "write" as const };
+    const p1 = (engine.policy.proposeEngram(writeClient, {
+      title: "Owner Approved Insight",
+      content: "Approved via Desktop IPC.",
+      author_role: "self",
+      project_slug: "memoria",
+    }).data as { proposal_id: string }).proposal_id;
+    const p2 = (engine.policy.proposeEngram(writeClient, {
+      title: "Rejected Insight",
+      content: "Should never enter ledger.",
+      author_role: "ai",
+      project_slug: "memoria",
+    }).data as { proposal_id: string }).proposal_id;
+
+    assert.equal(engine.ledger.readAll().length, 0);
+
+    // Owner approves p1 over Desktop IPC -> enters ledger on kept shelf
+    const approveResp = handleIpcRequest(engine, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "proposal_approve",
+      params: { proposal_id: p1, note: "Verified by owner" },
+    });
+    assert.equal(approveResp.error, undefined);
+    assert.equal(engine.index.getProposal(p1)?.status, "approved");
+    assert.equal(engine.index.getProposal(p1)?.decision_note, "Verified by owner");
+    assert.equal(engine.ledger.readAll().length, 1);
+
+    // Owner rejects p2 over Desktop IPC -> zero ledger mutation
+    const rejectResp = handleIpcRequest(engine, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "proposal_reject",
+      params: { proposal_id: p2, reason: "Out of scope" },
+    });
+    assert.equal(rejectResp.error, undefined);
+    assert.equal(engine.index.getProposal(p2)?.status, "rejected");
+    assert.equal(engine.index.getProposal(p2)?.decision_note, "Out of scope");
+    assert.equal(engine.ledger.readAll().length, 1);
+
+    // Exact SpineSnapshotResponse v1.2.0 schema check
+    const snapResp = handleIpcRequest(engine, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "spine_snapshot",
+      params: { shelf: "kept", limit: 1 },
+    });
+    const snap = snapResp.result as {
+      schema_version: string;
+      shelf: string;
+      generated_at: string;
+      nodes: unknown[];
+      edges: unknown[];
+      total_nodes: number;
+      truncated: boolean;
+    };
+    assert.equal(snap.schema_version, "1.2.0");
+    assert.equal(snap.shelf, "kept");
+    assert.ok(typeof snap.generated_at === "string" && snap.generated_at.includes("T"));
+    assert.equal(snap.nodes.length, 1);
+    assert.equal(snap.total_nodes, 1);
+    assert.equal(snap.truncated, false);
+
+    // Contract conformance: mcp/tools.json MUST NOT expose proposal_approve or proposal_reject (when sibling contracts/ is present)
+    const toolsJsonPath = join(process.cwd(), "..", "contracts", "mcp", "tools.json");
+    if (existsSync(toolsJsonPath)) {
+      const toolsCatalog = JSON.parse(readFileSync(toolsJsonPath, "utf8")) as {
+        schema_version: string;
+        owner_only_ipc_forbidden_in_mcp: string[];
+        tool_groups: Record<string, { tools: Array<{ name: string }> }>;
+      };
+      assert.equal(toolsCatalog.schema_version, "1.2.0");
+      const allMcpToolNames = Object.values(toolsCatalog.tool_groups).flatMap((g) => g.tools.map((t) => t.name));
+      assert.equal(allMcpToolNames.includes("proposal_approve"), false);
+      assert.equal(allMcpToolNames.includes("proposal_reject"), false);
+      assert.deepEqual(toolsCatalog.owner_only_ipc_forbidden_in_mcp, ["proposal_approve", "proposal_reject"]);
+    }
   } finally {
     engine.close();
     rmSync(env.root, { recursive: true, force: true });

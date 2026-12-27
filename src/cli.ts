@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { CortexEngine } from "./engine.js";
 import { runStdioMcpServer } from "./mcp/server.js";
+import { runStdioIpcServer } from "./ipc/server.js";
 import type { SessionTurnInput } from "./types.js";
 
 async function main(): Promise<void> {
@@ -10,6 +11,11 @@ async function main(): Promise<void> {
 
   if (!cmd || cmd === "mcp") {
     await runStdioMcpServer(engine.policy);
+    return;
+  }
+
+  if (cmd === "ipc") {
+    await runStdioIpcServer(engine);
     return;
   }
 
@@ -86,7 +92,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, status, verify, search, ingest, ingest-hook`);
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, verify, search, ingest, ingest-hook`);
   } finally {
     engine.close();
   }

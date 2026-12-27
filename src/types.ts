@@ -94,14 +94,26 @@ export type IpcCommand =
   | "toggle_reading_off"
   | "stage_proposal"
   | "refresh_graph"
-  | "spine_snapshot";
+  | "spine_snapshot"
+  | "proposal_approve"
+  | "proposal_reject";
 
 export interface IpcEnvelope {
-  ipc_version: "1.0.0";
+  ipc_version: "1.2.0";
   request_id: string;
   timestamp: string;
   command: IpcCommand;
   payload: Record<string, unknown>;
+}
+
+export interface SpineSnapshotResponse {
+  schema_version: "1.2.0";
+  shelf: ShelfFilter;
+  generated_at: string;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  total_nodes: number;
+  truncated: boolean;
 }
 
 export interface GraphNode {
@@ -127,6 +139,8 @@ export interface Proposal {
   action: "append_engram" | "link_synapse" | "update_folio" | "redact_engram";
   status: "pending" | "approved" | "rejected";
   created_at: string;
+  decision_note?: string | null;
+  decided_at?: string | null;
   payload: Record<string, unknown>;
 }
 
