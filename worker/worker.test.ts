@@ -160,3 +160,31 @@ test("astral-cortex-worker OAuth: omits form-action CSP and prevents slow_down s
   expect(ok.status).toBe(303);
   expect(ok.headers.get("location")).toContain(redirect);
 });
+
+test("astral-cortex-worker D1 row-budget guard: zero UNINDEXED FTS5 deletes and zero COUNT(*) on /health", async () => {
+  const src = readFileSync(join(import.meta.dir, "src", "index.ts"), "utf8");
+  expect(src).not.toMatch(/DELETE\s+FROM\s+\w+_fts\s+WHERE\s+(?!rowid\b)/i);
+  const healthBlock = src.slice(src.indexOf('pathname === "/health"'), src.indexOf("const oauthResp"));
+  expect(healthBlock).not.toMatch(/SELECT\s+COUNT\(\*\)/i);
+
+  let queries = 0;
+  const base = makeMemoryD1();
+  const countedDb: D1Database = {
+    prepare: (q: string) => {
+      const stmt = base.prepare(q);
+      const wrapStmt = (s: D1PreparedStatement): D1PreparedStatement => ({
+        bind: (...v: unknown[]) => wrapStmt(s.bind(...v)),
+        first: async <T,>() => { queries++; return s.first<T>(); },
+        all: async <T,>() => { queries++; return s.all<T>(); },
+        run: async () => { queries++; return s.run(); },
+      });
+      return wrapStmt(stmt);
+    },
+    batch: async (stmts) => { queries += stmts.length; return base.batch(stmts); },
+  };
+  const env: Env = { DB: countedDb, CORTEX_TOKEN: TOKEN, CORTEX_PUBLIC_HOST: HOST };
+  await worker.fetch(new Request(`${ORIGIN}/health`), env);
+  const afterCold = queries;
+  await worker.fetch(new Request(`${ORIGIN}/health`), env);
+  expect(queries).toBe(afterCold); // Warm /health must execute 0 D1 queries
+});

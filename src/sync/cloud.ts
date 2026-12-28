@@ -102,18 +102,10 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
     if (!ackResp.ok) throw new Error(`sync outbox ack failed HTTP ${ackResp.status}`);
   }
 
-  // 2. DIFF: Local kept Engrams + recent scrubbed saved summaries + Folios + Digests vs Cloud manifest
-  const manResp = await doFetch(`${baseUrl}/api/sync/manifest`, { headers, signal: AbortSignal.timeout(20_000) });
-  if (!manResp.ok) throw new Error(`sync manifest failed HTTP ${manResp.status}`);
-  const remote = (await manResp.json()) as {
-    engrams: Record<string, string>;
-    folios: Record<string, string>;
-    digests: Record<string, string>;
-  };
-
-  const keptEngrams = engine.ledger.readAll().filter((e) => e.shelf === "kept" && !e.private);
-  const recentSaved = engine.ledger
-    .readAll()
+  // 2. Compute local snapshot & hash first (zero D1 reads), short-circuit via 1-row /api/sync/state
+  const allLedger = engine.ledger.readAll();
+  const keptEngrams = allLedger.filter((e) => e.shelf === "kept" && !e.private);
+  const recentSaved = allLedger
     .filter(
       (e) =>
         e.shelf === "saved"
@@ -125,55 +117,46 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, savedLimit);
 
-  const engramsToPush: Array<{
-    engram_id: string; created_at: string; shelf: string; author_role: string;
-    source_platform: string; source_app: string; title: string; content: string;
-    project_slug: string | null; tags: string[]; redacted: boolean; sha256: string;
-  }> = [];
-
-  for (const e of [...keptEngrams, ...recentSaved]) {
+  const localEngrams = [...keptEngrams, ...recentSaved].map((e) => {
     const content = e.shelf === "saved" ? (e.content ?? "").slice(0, 800) : (e.content ?? "");
     const hash = sha256(`${e.engram_id}\n${e.shelf}\n${e.title}\n${content}\n${e.redacted}\n${(e.tags ?? []).join(",")}`);
-    if (remote.engrams[e.engram_id] !== hash) {
-      engramsToPush.push({
-        engram_id: e.engram_id,
-        created_at: e.created_at,
-        shelf: e.shelf,
-        author_role: e.author_role,
-        source_platform: e.source_platform,
-        source_app: e.source_app ?? e.source_platform,
-        title: e.title,
-        content,
-        project_slug: e.project_slug ?? null,
-        tags: e.tags ?? [],
-        redacted: Boolean(e.redacted),
-        sha256: hash,
-      });
-    }
-  }
+    return {
+      engram_id: e.engram_id,
+      created_at: e.created_at,
+      shelf: e.shelf,
+      author_role: e.author_role,
+      source_platform: e.source_platform,
+      source_app: e.source_app ?? e.source_platform,
+      title: e.title,
+      content,
+      project_slug: e.project_slug ?? null,
+      tags: e.tags ?? [],
+      redacted: Boolean(e.redacted),
+      sha256: hash,
+    };
+  });
 
-  const foliosToPush: Array<{ project_slug: string; title: string; status: string; markdown: string; sha256: string }> = [];
-  for (const f of engine.index.listFolios()) {
+  const localFolios = engine.index.listFolios().map((f) => {
     const slug = f.project_slug ?? f.folio_id;
     const markdown =
       f.export_path && existsSync(f.export_path)
         ? readFileSync(f.export_path, "utf8")
         : `# ${f.title}\n\n` + f.sections.map((s) => `## ${s.heading}\n` + s.lines.map((l) => `- ${l.text}`).join("\n")).join("\n\n");
-    const hash = sha256(`${slug}\n${f.title}\n${f.status}\n${markdown}`);
-    if (remote.folios[slug] !== hash) {
-      foliosToPush.push({ project_slug: slug, title: f.title, status: f.status, markdown, sha256: hash });
-    }
-  }
+    return {
+      project_slug: slug,
+      title: f.title,
+      status: f.status,
+      markdown,
+      sha256: sha256(`${slug}\n${f.title}\n${f.status}\n${markdown}`),
+    };
+  });
 
   const digestsDir = join(aiSessionsDir, "digests");
-  const digestsToPush: Array<{ name: string; content: string; sha256: string }> = [];
+  const localDigests: Array<{ name: string; content: string; sha256: string }> = [];
   if (existsSync(digestsDir)) {
     for (const file of readdirSync(digestsDir).filter((f) => f.endsWith(".md") || f.endsWith(".json"))) {
       const content = readFileSync(join(digestsDir, file), "utf8");
-      const hash = sha256(content);
-      if (remote.digests[file] !== hash) {
-        digestsToPush.push({ name: file, content, sha256: hash });
-      }
+      localDigests.push({ name: file, content, sha256: sha256(content) });
     }
   }
 
@@ -181,6 +164,52 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
     reading_off: String(engine.index.getReadingOff()),
     writing_off: String(engine.index.getWritingOff()),
   };
+
+  const syncHash = sha256(
+    [
+      ...localEngrams.map((e) => `e:${e.engram_id}:${e.sha256}`).sort(),
+      ...localFolios.map((f) => `f:${f.project_slug}:${f.sha256}`).sort(),
+      ...localDigests.map((d) => `d:${d.name}:${d.sha256}`).sort(),
+      `cfg:${settings.reading_off}:${settings.writing_off}`,
+    ].join("\n"),
+  );
+  const stats = {
+    engrams_kept: keptEngrams.filter((e) => !e.redacted).length,
+    engrams_saved: recentSaved.length,
+    folios: localFolios.length,
+    digests: localDigests.length,
+  };
+
+  try {
+    const stateResp = await doFetch(`${baseUrl}/api/sync/state`, { headers, signal: AbortSignal.timeout(15_000) });
+    if (stateResp.ok) {
+      const st = (await stateResp.json()) as { sync_hash?: string };
+      if (st.sync_hash === syncHash) {
+        return {
+          ok: true,
+          dry_run: dryRun,
+          pulled_from_cloud: pulled,
+          pending_push: { engrams: 0, folios: 0, digests: 0 },
+          pushed: { engrams: 0, folios: 0, digests: 0 },
+        };
+      }
+    }
+  } catch {
+    // older worker without /api/sync/state falls through to manifest
+  }
+
+  // 3. Only fetch full manifest when sync_hash changed
+  const manResp = await doFetch(`${baseUrl}/api/sync/manifest`, { headers, signal: AbortSignal.timeout(20_000) });
+  if (!manResp.ok) throw new Error(`sync manifest failed HTTP ${manResp.status}`);
+  const remote = (await manResp.json()) as {
+    engrams: Record<string, string>;
+    folios: Record<string, string>;
+    digests: Record<string, string>;
+  };
+
+  const engramsToPush = localEngrams.filter((e) => remote.engrams[e.engram_id] !== e.sha256);
+  const foliosToPush = localFolios.filter((f) => remote.folios[f.project_slug] !== f.sha256);
+  const digestsToPush = localDigests.filter((d) => remote.digests[d.name] !== d.sha256);
 
   let pushedEngrams = 0, pushedFolios = 0, pushedDigests = 0;
   if (!dryRun) {
@@ -198,11 +227,9 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
       await pushChunk({ engrams: batch });
       pushedEngrams += batch.length;
     }
-    if (foliosToPush.length || digestsToPush.length || true) {
-      await pushChunk({ folios: foliosToPush, digests: digestsToPush, settings });
-      pushedFolios = foliosToPush.length;
-      pushedDigests = digestsToPush.length;
-    }
+    await pushChunk({ folios: foliosToPush, digests: digestsToPush, settings, sync_hash: syncHash, stats });
+    pushedFolios = foliosToPush.length;
+    pushedDigests = digestsToPush.length;
   }
 
   return {

@@ -167,6 +167,22 @@ async function getFlag(db: D1Database, key: string): Promise<boolean> {
   return row?.value === "true";
 }
 
+type CortexHealthStats = { engrams_kept: number; engrams_saved: number; folios: number; digests: number };
+let cortexStatsCache: { at: number; stats: CortexHealthStats } | null = null;
+const CORTEX_CACHE_TTL_MS = 5 * 60_000;
+
+async function getCachedCortexStats(db: D1Database): Promise<CortexHealthStats> {
+  const now = Date.now();
+  if (cortexStatsCache && now - cortexStatsCache.at < CORTEX_CACHE_TTL_MS) return cortexStatsCache.stats;
+  const row = await db.prepare("SELECT value FROM settings WHERE key = 'health_stats'").first<{ value: string }>().catch(() => null);
+  let stats: CortexHealthStats = { engrams_kept: 0, engrams_saved: 0, folios: 0, digests: 0 };
+  if (row?.value) {
+    try { stats = JSON.parse(row.value) as CortexHealthStats; } catch { /* fallback */ }
+  }
+  cortexStatsCache = { at: now, stats };
+  return stats;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const token = (env.CORTEX_TOKEN ?? "").trim();
@@ -189,20 +205,16 @@ export default {
 
     const { pathname } = new URL(request.url);
     if (pathname === "/health") {
-      const kept = await env.DB.prepare("SELECT COUNT(*) AS n FROM engrams WHERE shelf = 'kept' AND redacted = 0").first<{ n: number }>().catch(() => ({ n: 0 }));
-      const saved = await env.DB.prepare("SELECT COUNT(*) AS n FROM engrams WHERE shelf = 'saved' AND redacted = 0").first<{ n: number }>().catch(() => ({ n: 0 }));
-      const folios = await env.DB.prepare("SELECT COUNT(*) AS n FROM folios").first<{ n: number }>().catch(() => ({ n: 0 }));
-      const digests = await env.DB.prepare("SELECT COUNT(*) AS n FROM digests").first<{ n: number }>().catch(() => ({ n: 0 }));
-      const outbox = await env.DB.prepare("SELECT COUNT(*) AS n FROM sync_outbox WHERE pulled = 0").first<{ n: number }>().catch(() => ({ n: 0 }));
+      // Zero COUNT(*) table scans: reads 1 cached settings row on cold start, 0 D1 rows when warm.
+      const stats = await getCachedCortexStats(env.DB);
       return Response.json({
         status: "ok",
         name: "astral-cortex",
         mode: "cloudflare-worker",
-        engrams_kept: kept?.n ?? 0,
-        engrams_saved: saved?.n ?? 0,
-        folios: folios?.n ?? 0,
-        digests: digests?.n ?? 0,
-        pending_outbox: outbox?.n ?? 0,
+        engrams_kept: stats.engrams_kept,
+        engrams_saved: stats.engrams_saved,
+        folios: stats.folios,
+        digests: stats.digests,
       });
     }
 
@@ -228,6 +240,11 @@ export default {
         }
         return Response.json({ ok: true, acked: clean.length });
       }
+      if (pathname === "/api/sync/state" && request.method === "GET") {
+        const hashRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'sync_hash'").first<{ value: string }>().catch(() => null);
+        const stats = await getCachedCortexStats(env.DB);
+        return Response.json({ sync_hash: hashRow?.value ?? "", stats });
+      }
       if (pathname === "/api/sync/manifest" && request.method === "GET") {
         const eng = await env.DB.prepare("SELECT engram_id, sha256 FROM engrams").all<{ engram_id: string; sha256: string }>();
         const fol = await env.DB.prepare("SELECT project_slug, sha256 FROM folios").all<{ project_slug: string; sha256: string }>();
@@ -248,12 +265,16 @@ export default {
           folios?: Array<{ project_slug: string; title: string; status: string; markdown: string; sha256: string }>;
           digests?: Array<{ name: string; content: string; sha256: string }>;
           settings?: Record<string, string>;
+          sync_hash?: string;
+          stats?: CortexHealthStats;
         };
         const nowIso = new Date().toISOString();
         const stmts: D1PreparedStatement[] = [];
         for (const e of body.engrams ?? []) {
           const tagsJson = JSON.stringify(e.tags ?? []);
           const tagsFlat = (e.tags ?? []).join(" ");
+          // O(1) FTS5 delete via rowid (NEVER WHERE engram_id = ? on UNINDEXED column, which causes O(N^2) table scans!)
+          stmts.push(env.DB.prepare("DELETE FROM engrams_fts WHERE rowid = (SELECT rowid FROM engrams WHERE engram_id = ?)").bind(e.engram_id));
           stmts.push(
             env.DB.prepare(
               "INSERT INTO engrams (engram_id, created_at, shelf, author_role, source_platform, source_app, title, content, project_slug, tags_json, redacted, sha256, updated_at) " +
@@ -264,11 +285,10 @@ export default {
               scrub(e.title), scrub(e.content), e.project_slug ?? null, tagsJson, e.redacted ? 1 : 0, e.sha256, nowIso,
             ),
           );
-          stmts.push(env.DB.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").bind(e.engram_id));
           if (!e.redacted) {
             stmts.push(
-              env.DB.prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-                .bind(e.engram_id, scrub(e.title), scrub(e.content), tagsFlat),
+              env.DB.prepare("INSERT INTO engrams_fts (rowid, engram_id, title, content, tags) SELECT rowid, engram_id, title, content, ? FROM engrams WHERE engram_id = ?")
+                .bind(tagsFlat, e.engram_id),
             );
           }
         }
@@ -292,6 +312,19 @@ export default {
           stmts.push(
             env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(k, String(v)),
           );
+        }
+        if (typeof body.sync_hash === "string") {
+          stmts.push(
+            env.DB.prepare("INSERT INTO settings (key, value) VALUES ('sync_hash', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+              .bind(body.sync_hash),
+          );
+        }
+        if (body.stats) {
+          stmts.push(
+            env.DB.prepare("INSERT INTO settings (key, value) VALUES ('health_stats', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+              .bind(JSON.stringify(body.stats)),
+          );
+          cortexStatsCache = { at: Date.now(), stats: body.stats };
         }
         if (stmts.length) await env.DB.batch(stmts);
         return Response.json({
@@ -451,8 +484,8 @@ export default {
             "INSERT INTO engrams (engram_id, created_at, shelf, author_role, source_platform, source_app, title, content, project_slug, tags_json, redacted, sha256, updated_at) " +
               "VALUES (?, ?, ?, 'self', 'manual', 'astral-cortex-cloud', ?, ?, ?, ?, 0, ?, ?)",
           ).bind(engramId, nowIso, shelf, title, content, projectSlug, JSON.stringify(tags), hash, nowIso),
-          env.DB.prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-            .bind(engramId, title, content, tags.join(" ")),
+          env.DB.prepare("INSERT INTO engrams_fts (rowid, engram_id, title, content, tags) SELECT rowid, engram_id, title, content, ? FROM engrams WHERE engram_id = ?")
+            .bind(tags.join(" "), engramId),
           env.DB.prepare("INSERT INTO sync_outbox (op, idempotency_key, payload_json, created_at, pulled) VALUES (?, ?, ?, ?, 0)")
             .bind(name === "cortex_save_research" ? "save_research" : "save_engram", idem, JSON.stringify(payload), nowIso),
         ]);
