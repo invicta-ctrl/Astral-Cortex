@@ -79,4 +79,9 @@ What keeps it small and quiet:
 - `writing_off` stops learning and `reading_off` stops reading what was learned. Private and redacted records are never linked, and a redaction deletes the record's bonds.
 - Bonds are part of a move, an archive and a restore, because they cannot be worked out again.
 
+## Session Adapters & Zero-Token Ingestion
+- `cortex ingest-watch [--source claude|gemini|antigravity|all] [--once] [--dry-run]` — incremental zero-LLM sweep for Claude Code, Gemini CLI, and Antigravity transcripts onto `shelf: "saved"` (never flips human Living Folios to `stale`).
+- `cortex digest [--out <dir>]` — generates deterministic `< 2 KB` Markdown/JSON rollups (`sessions-index.json`, `project-activity.md`, `tool-friction.md`).
+- See [docs/SESSION-ADAPTERS.md](docs/SESSION-ADAPTERS.md) for the `SessionAdapter` contract, 3-layer tag taxonomy, and the Codex (`v1.3.0`) + future-agent blueprints.
+
 See [SECURITY.md](SECURITY.md) for security boundaries and reporting.

@@ -23,6 +23,10 @@ export interface SearchQuery {
   author_role?: AuthorRole;
   shelf?: ShelfFilter;
   project_slug?: string;
+  source_app?: string;
+  tag?: string;
+  include_tools?: boolean;
+  mode?: "compact" | "full";
   from?: string;
   to?: string;
   limit?: number;
@@ -35,10 +39,22 @@ export interface SearchHit {
   author_role: AuthorRole;
   shelf: Shelf;
   source_platform: string;
+  source_app?: string | null;
   created_at: string;
   project_slug: string | null;
   pasted_mixed: boolean;
   score: number;
+}
+
+export interface DigestStats {
+  generated_at: string;
+  total_kept: number;
+  total_saved: number;
+  by_source: Record<string, number>;
+  by_project: Array<{ project_slug: string; kept: number; saved: number; latest: string }>;
+  recent_sessions: Array<{ session_id: string; source_app: string; project_slug: string | null; turns: number; last_at: string }>;
+  tool_total: number;
+  top_tools: Array<{ tool: string; count: number; errors: number }>;
 }
 
 /** Everything the index holds that the ledger does not, so an archive or a move can carry it. */
@@ -302,8 +318,9 @@ export class CortexIndex {
       insSynapse.run(engram.engram_id, s.target_id, s.relation, s.weight);
     }
 
-    // Deterministically mark any Folio linked to this project_slug as stale
-    if (engram.project_slug) {
+    // Deterministically mark any Folio linked to this project_slug as stale ONLY for shelf === "kept".
+    // Auto-ingested shelf === "saved" session turns stay linked without spamming stale alerts on human Folios.
+    if (engram.project_slug && (engram.shelf ?? "kept") === "kept") {
       this.markFoliosStaleForProject(engram.project_slug);
     }
   }
@@ -366,6 +383,17 @@ export class CortexIndex {
       conditions.push("e.project_slug = ?");
       params.push(q.project_slug);
     }
+    if (q.source_app) {
+      conditions.push("e.source_app = ?");
+      params.push(q.source_app);
+    }
+    if (q.tag) {
+      conditions.push("e.tags_json LIKE ?");
+      params.push(`%"${q.tag.replace(/[%_"]/g, "")}"%`);
+    }
+    if (!q.include_tools && q.author_role !== "other") {
+      conditions.push("e.tags_json NOT LIKE '%\"layer:tool\"%'");
+    }
     if (q.from) {
       conditions.push("e.created_at >= ?");
       params.push(q.from);
@@ -375,6 +403,7 @@ export class CortexIndex {
       params.push(q.to);
     }
 
+    const snippetLen = q.mode === "full" ? 240 : 160;
     params.push(limit);
 
     // SQLite bm25() returns negative scores (more negative = better match).
@@ -384,10 +413,11 @@ export class CortexIndex {
       SELECT
         e.engram_id,
         e.title,
-        COALESCE(substr(e.content, 1, 240), '') AS snippet,
+        COALESCE(substr(e.content, 1, ${snippetLen}), '') AS snippet,
         e.author_role,
         e.shelf,
         e.source_platform,
+        e.source_app,
         e.created_at,
         e.project_slug,
         e.pasted_mixed,
@@ -410,6 +440,7 @@ export class CortexIndex {
       author_role: r.author_role as AuthorRole,
       shelf: (r.shelf as Shelf) ?? "kept",
       source_platform: String(r.source_platform),
+      source_app: r.source_app ? String(r.source_app) : null,
       created_at: String(r.created_at),
       project_slug: r.project_slug ? String(r.project_slug) : null,
       pasted_mixed: Boolean(r.pasted_mixed),
@@ -471,6 +502,118 @@ export class CortexIndex {
       .prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE project_slug = ? AND redacted = 0")
       .get(projectSlug) as Record<string, unknown>;
     return Number(row?.cnt ?? 0);
+  }
+
+  getKeptAnchorIdsForProject(projectSlug: string, limit = 3): string[] {
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id
+        FROM engrams
+        WHERE project_slug = ? AND shelf = 'kept' AND private = 0 AND redacted = 0
+        ORDER BY created_at DESC
+        LIMIT ?
+      `)
+      .all(projectSlug, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => String(r.engram_id));
+  }
+
+  getDigestStats(): DigestStats {
+    const shelfRows = this.db
+      .prepare("SELECT shelf, COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 GROUP BY shelf")
+      .all() as Array<Record<string, unknown>>;
+    let totalKept = 0;
+    let totalSaved = 0;
+    for (const r of shelfRows) {
+      if (r.shelf === "kept") totalKept = Number(r.cnt ?? 0);
+      else if (r.shelf === "saved") totalSaved = Number(r.cnt ?? 0);
+    }
+
+    const sourceRows = this.db
+      .prepare(`
+        SELECT COALESCE(source_app, source_platform) AS src, COUNT(*) AS cnt
+        FROM engrams
+        WHERE private = 0 AND redacted = 0 AND shelf = 'saved'
+        GROUP BY src
+        ORDER BY cnt DESC
+      `)
+      .all() as Array<Record<string, unknown>>;
+    const bySource: Record<string, number> = {};
+    for (const r of sourceRows) bySource[String(r.src)] = Number(r.cnt ?? 0);
+
+    const projRows = this.db
+      .prepare(`
+        SELECT
+          COALESCE(project_slug, '(unscoped)') AS slug,
+          SUM(CASE WHEN shelf = 'kept' THEN 1 ELSE 0 END) AS kept,
+          SUM(CASE WHEN shelf = 'saved' THEN 1 ELSE 0 END) AS saved,
+          MAX(created_at) AS latest
+        FROM engrams
+        WHERE private = 0 AND redacted = 0
+        GROUP BY slug
+        ORDER BY latest DESC
+        LIMIT 20
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const sessRows = this.db
+      .prepare(`
+        SELECT
+          source_conversation_id AS sid,
+          COALESCE(source_app, source_platform) AS src,
+          MAX(project_slug) AS slug,
+          COUNT(*) AS turns,
+          MAX(created_at) AS last_at
+        FROM engrams
+        WHERE private = 0 AND redacted = 0 AND shelf = 'saved' AND source_conversation_id IS NOT NULL
+        GROUP BY source_conversation_id, src
+        ORDER BY last_at DESC
+        LIMIT 20
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const toolRows = this.db
+      .prepare(`
+        SELECT content
+        FROM engrams
+        WHERE private = 0 AND redacted = 0 AND (author_role = 'other' OR tags_json LIKE '%"layer:tool"%')
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const toolCounts = new Map<string, { count: number; errors: number }>();
+    for (const r of toolRows) {
+      const text = String(r.content ?? "");
+      const m = text.match(/^\[Tool:\s*([^\s\]]+)/i);
+      const name = m ? m[1]! : "other";
+      const cur = toolCounts.get(name) ?? { count: 0, errors: 0 };
+      cur.count++;
+      if (/\berror\b|\bfail(?:ed)?\b|\bexit\s+[1-9]/i.test(text)) cur.errors++;
+      toolCounts.set(name, cur);
+    }
+    const topTools = [...toolCounts.entries()]
+      .map(([tool, v]) => ({ tool, count: v.count, errors: v.errors }))
+      .sort((a, b) => b.errors - a.errors || b.count - a.count);
+
+    return {
+      generated_at: new Date().toISOString(),
+      total_kept: totalKept,
+      total_saved: totalSaved,
+      by_source: bySource,
+      by_project: projRows.map((r) => ({
+        project_slug: String(r.slug),
+        kept: Number(r.kept ?? 0),
+        saved: Number(r.saved ?? 0),
+        latest: String(r.latest ?? ""),
+      })),
+      recent_sessions: sessRows.map((r) => ({
+        session_id: String(r.sid),
+        source_app: String(r.src),
+        project_slug: r.slug ? String(r.slug) : null,
+        turns: Number(r.turns ?? 0),
+        last_at: String(r.last_at ?? ""),
+      })),
+      tool_total: toolRows.length,
+      top_tools: topTools,
+    };
   }
 
   getPublicEngram(engramId: string): Record<string, unknown> | null {

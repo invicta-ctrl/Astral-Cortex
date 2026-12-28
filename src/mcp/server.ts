@@ -23,12 +23,16 @@ export function createCortexMcpServer(
   // Group 1: Search & Retrieve
   server.tool(
     "cortex_search",
-    "Zero-AI FTS5 BM25 search across non-private, non-redacted Engrams (title 5x, self 1.3x, kept 1.15x).",
+    "Zero-AI FTS5 BM25 search across non-private, non-redacted Engrams (title 5x, self 1.3x, kept 1.15x). Hides layer:tool noise by default and returns compact hits.",
     {
       query: z.string().min(1),
       author_role: z.enum(["self", "ai", "other"]).optional(),
       shelf: z.enum(["kept", "saved", "all"]).optional(),
       project_slug: z.string().optional(),
+      source_app: z.string().optional(),
+      tag: z.string().optional(),
+      include_tools: z.boolean().optional(),
+      mode: z.enum(["compact", "full"]).optional(),
       from: z.string().optional(),
       to: z.string().optional(),
       limit: z.number().int().min(1).max(100).optional(),

@@ -15,6 +15,7 @@ import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult
 import { CortexIndex } from "./index/sqlite.js";
 import { scrubSecrets } from "./ingest/scrubber.js";
 import { ingestOfficialExport, type IngestReport } from "./ingest/unpacker.js";
+import { capOtherContent, isNoiseMessage, normalizeTags, shortSessionTag, sourceTag } from "./ingest/adapters/shared.js";
 import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
 import { buildAndSaveFolio, type BuildFolioInput } from "./folio/folio.js";
 import { McpPolicyService } from "./mcp/policy.js";
@@ -130,6 +131,10 @@ export class CortexEngine {
     const platform = mapSourceAppToPlatform(input.source_app);
     const baseTags = [...new Set([...(input.tags ?? []), "research", "kept"])];
 
+    const freshBefore = input.project_slug
+      ? this.index.listFolios().filter((f) => f.project_slug === input.project_slug && f.status === "fresh").length
+      : 0;
+
     const selfEng = this.append({
       author_role: "self",
       shelf: "kept",
@@ -158,7 +163,8 @@ export class CortexEngine {
       synapses: [{ target_id: selfEng.engram_id, relation: "provenance", weight: 1.0 }],
     });
 
-    const staleFolios = input.project_slug ? this.index.markFoliosStaleForProject(input.project_slug) : 0;
+    const extraStale = input.project_slug ? this.index.markFoliosStaleForProject(input.project_slug) : 0;
+    const staleFolios = Math.max(freshBefore, extraStale);
 
     // Stage a cited HITL Folio update Proposal without touching any Folio .md file on disk
     const targetFolioSlug = (input.project_slug ?? input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "research";
@@ -216,26 +222,63 @@ export class CortexEngine {
     skipped_duplicates: number;
     secrets_scrubbed: number;
   } {
-    const platform = mapSourceAppToPlatform(input.source_app);
+    const platform = input.source_platform ?? mapSourceAppToPlatform(input.source_app);
     const ingestedIds: string[] = [];
     let skippedDuplicates = 0;
     let secretsScrubbed = 0;
     let prevEngramId: string | null = null;
+    let linkedKeptAnchor = false;
+
+    const keptAnchors = input.project_slug
+      ? this.index.getKeptAnchorIdsForProject(input.project_slug, 3)
+      : [];
 
     const sorted = [...input.turns].sort((a, b) => a.turn_index - b.turn_index);
+    const sessTag = shortSessionTag(input.session_id);
+    const srcTag = sourceTag(input.source_app);
+
     for (const turn of sorted) {
-      const contentHash = sha256Hex(turn.content);
+      const normalizedContent = turn.author_role === "other"
+        ? capOtherContent(turn.content)
+        : turn.content.trim();
+      if (isNoiseMessage(normalizedContent)) {
+        continue;
+      }
+
+      const contentHash = sha256Hex(normalizedContent);
       const idempKey = `session:${input.session_id}:${turn.turn_index}:${contentHash}`;
       const existingId = this.index.hasIdempotencyKey(idempKey);
       if (existingId) {
         skippedDuplicates++;
         prevEngramId = existingId;
+        linkedKeptAnchor = true;
         continue;
       }
 
-      const synapses = prevEngramId
-        ? [{ target_id: prevEngramId, relation: turn.author_role === "self" ? ("authored" as const) : ("provenance" as const), weight: 1.0 }]
-        : [];
+      const synapses: Array<{ target_id: string; relation: "authored" | "provenance" | "inferred"; weight: number }> = [];
+      if (prevEngramId) {
+        synapses.push({
+          target_id: prevEngramId,
+          relation: turn.author_role === "self" ? "authored" : "provenance",
+          weight: 1.0,
+        });
+      }
+      if (!linkedKeptAnchor && keptAnchors.length > 0) {
+        for (const targetId of keptAnchors) {
+          synapses.push({ target_id: targetId, relation: "inferred", weight: 0.4 });
+        }
+        linkedKeptAnchor = true;
+      }
+
+      const hasExplicitLayer = (turn.tags ?? []).some((t) => t.startsWith("layer:"));
+      const isCompactTool = turn.author_role === "other" && normalizedContent.startsWith("[Tool:");
+      const defaultLayer = isCompactTool ? "layer:tool" : "layer:ai-session";
+      const tags = normalizeTags([
+        ...(hasExplicitLayer ? [] : [defaultLayer]),
+        ...(turn.tags ?? []),
+        srcTag,
+        sessTag,
+      ]);
 
       const eng = this.append({
         author_role: turn.author_role,
@@ -245,10 +288,10 @@ export class CortexEngine {
         source_conversation_id: input.session_id,
         idempotency_key: idempKey,
         title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
-        content: turn.content,
+        content: normalizedContent,
         created_at: turn.occurred_at,
         project_slug: input.project_slug ?? null,
-        tags: ["auto-ingest", input.source_app],
+        tags,
         synapses,
       });
 

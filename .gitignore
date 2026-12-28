@@ -8,5 +8,10 @@ dist/
 .env.*
 tmp/
 *.ndjson
+*.jsonl
+*.bak-*
+ai-sessions/
+ingest-cursors.json
+cloudflared*.yml
 cortex-*Z.zip
 cortex-settings.json

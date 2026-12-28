@@ -143,13 +143,40 @@ export class McpPolicyService {
   // --- Group 1: Search & Retrieve (read) ---
   search(
     ctx: ClientContext,
-    args: { query: string; author_role?: AuthorRole; shelf?: ShelfFilter; project_slug?: string; from?: string; to?: string; limit?: number },
+    args: {
+      query: string;
+      author_role?: AuthorRole;
+      shelf?: ShelfFilter;
+      project_slug?: string;
+      source_app?: string;
+      tag?: string;
+      include_tools?: boolean;
+      mode?: "compact" | "full";
+      from?: string;
+      to?: string;
+      limit?: number;
+    },
   ): PolicyResponse {
     const denied = this.guard(ctx, "read", "cortex_search", "read");
     if (denied) return denied;
-    const hits = this.index.search(args);
+    const mode = args.mode ?? "compact";
+    const hits = this.index.search({ ...args, mode });
     this.recordAllow(ctx, "cortex_search", hits.map((h) => h.engram_id));
-    return { ok: true, data: { hits, count: hits.length } };
+    if (mode === "compact") {
+      const compactHits = hits.map((h) => ({
+        engram_id: h.engram_id,
+        title: h.title,
+        snippet: h.snippet.slice(0, 160),
+        author_role: h.author_role,
+        shelf: h.shelf,
+        source_app: h.source_app ?? h.source_platform,
+        created_at: h.created_at,
+        project_slug: h.project_slug,
+        score: Number(h.score.toFixed(3)),
+      }));
+      return { ok: true, data: { hits: compactHits, count: compactHits.length, mode } };
+    }
+    return { ok: true, data: { hits, count: hits.length, mode } };
   }
 
   getEngram(ctx: ClientContext, engramId: string): PolicyResponse {

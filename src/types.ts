@@ -171,11 +171,13 @@ export interface SessionTurnInput {
   author_role: AuthorRole;
   content: string;
   occurred_at: string;
+  tags?: string[];
 }
 
 export interface IngestSessionInput {
   session_id: string;
   source_app: string;
+  source_platform?: SourcePlatform;
   project_slug?: string | null;
   turns: SessionTurnInput[];
 }

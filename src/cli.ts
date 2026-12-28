@@ -1,9 +1,23 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { exportArchive, restoreArchive } from "./archive.js";
 import { resolveCortexConfig, settingsPath } from "./config.js";
 import { CortexEngine } from "./engine.js";
 import { catchUp, ledgerCounts, moveHome, rebuildCurrentIndex, useHome } from "./home.js";
+import {
+  AntigravityAdapter,
+  ClaudeCodeAdapter,
+  defaultStateDir,
+  deriveProjectSlug,
+  GeminiCliAdapter,
+  readCursors,
+  runIngestWatch,
+  writeCursors,
+  type WatchSourceFilter,
+} from "./ingest/adapters/index.js";
+import { generateDigests } from "./ingest/digest.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
 import type { SessionTurnInput } from "./types.js";
@@ -123,33 +137,168 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "ingest-hook") {
-      // Usage: cortex ingest-hook --source <claude|antigravity|router> [--session <id>] [--project <slug>] [--file <path>]
+      // Usage: cortex ingest-hook --source <claude|gemini|antigravity|router> [--session <id>] [--project <slug>] [--file <path>] [--state-dir <dir>]
       let source = "router";
       let sessionId = `sess_${Date.now()}`;
       let projectSlug: string | null = null;
       let filePath: string | null = null;
+      let stateDir = defaultStateDir();
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--source" && args[i + 1]) source = args[++i];
         else if (args[i] === "--session" && args[i + 1]) sessionId = args[++i];
         else if (args[i] === "--project" && args[i + 1]) projectSlug = args[++i];
         else if (args[i] === "--file" && args[i + 1]) filePath = args[++i];
+        else if (args[i] === "--state-dir" && args[i + 1]) stateDir = args[++i];
       }
-      const raw = filePath ? readFileSync(filePath, "utf8") : readFileSync(0, "utf8");
-      const parsed = JSON.parse(raw) as { session_id?: string; project_slug?: string; turns?: SessionTurnInput[] } | SessionTurnInput[];
-      const turns = Array.isArray(parsed) ? parsed : (parsed.turns ?? []);
-      const finalSession = (!Array.isArray(parsed) && parsed.session_id) ? parsed.session_id : sessionId;
-      const finalProject = (!Array.isArray(parsed) && parsed.project_slug) ? parsed.project_slug : projectSlug;
-      const res = engine.ingestSession({
-        session_id: finalSession,
-        source_app: source,
-        project_slug: finalProject,
-        turns,
-      });
-      console.log(JSON.stringify(res, null, 2));
+
+      let raw = "";
+      try {
+        raw = filePath ? readFileSync(filePath, "utf8") : readFileSync(0, "utf8");
+      } catch (err) {
+        console.error(`cortex ingest-hook: unable to read input (${err instanceof Error ? err.message : String(err)})`);
+        return;
+      }
+
+      const trimmed = raw.replace(/^\uFEFF/, "").trim();
+      if (!trimmed) {
+        console.error("cortex ingest-hook: empty input, skipping");
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        console.error(`cortex ingest-hook: malformed JSON input (${err instanceof Error ? err.message : String(err)})`);
+        return;
+      }
+
+      // 1. Pre-normalized turns array or { turns: [...] }
+      if (Array.isArray(parsed) || (parsed && typeof parsed === "object" && Array.isArray((parsed as { turns?: unknown }).turns))) {
+        const obj = Array.isArray(parsed) ? null : (parsed as { session_id?: string; project_slug?: string; turns: SessionTurnInput[] });
+        const turns = Array.isArray(parsed) ? (parsed as SessionTurnInput[]) : obj!.turns;
+        const finalSession = obj?.session_id || sessionId;
+        const finalProject = obj?.project_slug ?? projectSlug;
+        const res = engine.ingestSession({
+          session_id: finalSession,
+          source_app: source,
+          project_slug: finalProject,
+          turns,
+        });
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+
+      // 2. Raw hook stdin JSON (transcript_path, session_id, cwd, conversationId, hook_event_name)
+      if (!parsed || typeof parsed !== "object") {
+        console.error("cortex ingest-hook: unsupported payload shape, skipping");
+        return;
+      }
+      const hook = parsed as Record<string, unknown>;
+      const hookCwd = typeof hook.cwd === "string"
+        ? hook.cwd
+        : Array.isArray(hook.workspacePaths) && typeof hook.workspacePaths[0] === "string"
+          ? hook.workspacePaths[0]
+          : null;
+      const derivedProject = projectSlug ?? deriveProjectSlug(hookCwd);
+      const transcriptPath = typeof hook.transcript_path === "string" && hook.transcript_path
+        ? hook.transcript_path
+        : typeof hook.transcriptPath === "string" && hook.transcriptPath
+          ? hook.transcriptPath
+          : null;
+      const convId = typeof hook.conversationId === "string" && hook.conversationId
+        ? hook.conversationId
+        : typeof hook.conversation_id === "string" && hook.conversation_id
+          ? hook.conversation_id
+          : typeof hook.session_id === "string" && hook.session_id
+            ? hook.session_id
+            : null;
+
+      let targetFile: string | null = transcriptPath;
+      const normSource = source.toLowerCase();
+      if (!targetFile && normSource.includes("antigravity") && convId) {
+        const candidates = [
+          join(homedir(), ".gemini", "antigravity", "brain", convId, ".system_generated", "logs", "transcript_full.jsonl"),
+          join(homedir(), ".gemini", "antigravity", "brain", convId, ".system_generated", "logs", "transcript.jsonl"),
+          join(homedir(), ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs", "transcript_full.jsonl"),
+          join(homedir(), ".gemini", "antigravity-cli", "brain", convId, ".system_generated", "logs", "transcript.jsonl"),
+        ];
+        targetFile = candidates.find((p) => existsSync(p)) ?? null;
+      }
+
+      if (targetFile && existsSync(targetFile)) {
+        const adapter = normSource.includes("claude")
+          ? new ClaudeCodeAdapter()
+          : normSource.includes("gemini")
+            ? new GeminiCliAdapter()
+            : new AntigravityAdapter();
+        const cursorPath = join(stateDir, "ingest-cursors.json");
+        const store = readCursors(cursorPath);
+        const chunk = adapter.parseIncremental(targetFile, store.cursors[targetFile]);
+        if (chunk && chunk.turns.length > 0) {
+          engine.ingestSession({
+            session_id: convId || chunk.session_id,
+            source_app: chunk.source_app,
+            source_platform: chunk.source_platform,
+            project_slug: derivedProject ?? chunk.project_slug,
+            turns: chunk.turns,
+          });
+          store.cursors[targetFile] = chunk.nextCursor;
+          writeCursors(cursorPath, store);
+        }
+        return;
+      }
+
+      // Fallback: run incremental watch for that source if no single transcript_path was supplied
+      if (normSource.includes("claude") || normSource.includes("gemini") || normSource.includes("antigravity")) {
+        const watchSource: WatchSourceFilter = normSource.includes("claude")
+          ? "claude"
+          : normSource.includes("gemini")
+            ? "gemini"
+            : "antigravity";
+        runIngestWatch(engine, { source: watchSource, stateDir });
+        return;
+      }
+
+      console.error(`cortex ingest-hook: no transcript_path or turns found for source=${source}`);
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook`);
+    if (cmd === "ingest-watch") {
+      let source: WatchSourceFilter = "all";
+      let dryRun = false;
+      let stateDir: string | undefined;
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--source" && args[i + 1]) {
+          const val = args[++i] as WatchSourceFilter;
+          if (!["claude", "gemini", "antigravity", "all"].includes(val)) {
+            throw new Error(`Invalid --source "${val}". Expected: claude|gemini|antigravity|all`);
+          }
+          source = val;
+        } else if (args[i] === "--dry-run") {
+          dryRun = true;
+        } else if (args[i] === "--once") {
+          // Single-pass incremental sweep (default behavior)
+        } else if (args[i] === "--state-dir" && args[i + 1]) {
+          stateDir = args[++i];
+        }
+      }
+      const report = runIngestWatch(engine, { source, dryRun, stateDir });
+      print(report);
+      return;
+    }
+
+    if (cmd === "digest") {
+      let outDir: string | undefined;
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--out" && args[i + 1]) outDir = args[++i];
+      }
+      const result = generateDigests(engine.index, outDir);
+      print(result);
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest`);
   } finally {
     engine.close();
   }
