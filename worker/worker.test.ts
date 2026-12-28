@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import worker, { type D1Database, type D1PreparedStatement, type Env } from "./src/index";
+import { createWorkerOAuth } from "./src/oauth";
 
 function makeMemoryD1(): D1Database {
   const sqlite = new Database(":memory:");
@@ -83,4 +85,78 @@ test("astral-cortex-worker: MCP handshake, save_research -> outbox, FTS5 search,
   const blocked = await rpc("tools/call", { name: "cortex_search", arguments: { query: "Cloudflare" } });
   expect(blocked.result.isError).toBe(true);
   expect(blocked.result.content[0].text).toContain("READING_OFF");
+});
+
+test("astral-cortex-worker OAuth: omits form-action CSP and prevents slow_down stacking", async () => {
+  let clock = 1_700_000_000_000;
+  let tokenCalls = 0;
+  let state: "slow_down" | "ok" = "slow_down";
+  const oauth = createWorkerOAuth({
+    token: TOKEN,
+    publicHost: HOST,
+    resourceName: "Astral Cortex",
+    keyPrefix: "astral-cortex",
+    tokenLabel: "CORTEX_TOKEN",
+    now: () => clock,
+    github: { clientId: "Iv1.test", userId: 777 },
+    fetch: async (url) => {
+      if (url.includes("/login/device/code")) {
+        return Response.json({ device_code: "dev1", user_code: "CORT-5678", expires_in: 900, interval: 5 });
+      }
+      if (url.includes("/login/oauth/access_token")) {
+        tokenCalls++;
+        return state === "slow_down"
+          ? Response.json({ error: "slow_down", interval: 10 })
+          : Response.json({ access_token: "gho_ok" });
+      }
+      return Response.json({ id: 777 });
+    },
+  });
+
+  const redirect = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const challenge = createHash("sha256").update("v".repeat(64)).digest("base64url");
+  const reg = await (await oauth.handle(new Request(`${ORIGIN}/register`, {
+    method: "POST",
+    headers: { Host: HOST, "Content-Type": "application/json" },
+    body: JSON.stringify({ client_name: "ChatGPT", redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
+  }))!).json() as { client_id: string };
+  const base = {
+    client_id: reg.client_id,
+    redirect_uri: redirect,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state: "st1",
+  };
+  const post = (extra: Record<string, string>) => oauth.handle(new Request(`${ORIGIN}/authorize`, {
+    method: "POST",
+    headers: { Host: HOST, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ ...base, ...extra }).toString(),
+  }))!;
+
+  const s1 = await post({ action: "github" });
+  expect(s1.headers.get("content-security-policy")).not.toContain("form-action");
+  const html1 = await s1.text();
+  expect(html1).toContain('data-wait="6"');
+  const d1 = /name="device" value="([^"]+)"/.exec(html1)![1]!;
+
+  clock += 2_000;
+  expect(await (await post({ action: "check", device: d1 })).text()).toContain("not sent to GitHub");
+  expect(tokenCalls).toBe(0);
+
+  clock += 4_000;
+  const s2 = await post({ action: "check", device: d1 });
+  expect(tokenCalls).toBe(1);
+  const html2 = await s2.text();
+  expect(html2).toContain('data-wait="11"');
+  const d2 = /name="device" value="([^"]+)"/.exec(html2)![1]!;
+  clock += 5_000;
+  await post({ action: "check", device: d2 });
+  expect(tokenCalls).toBe(1);
+
+  state = "ok";
+  clock += 6_000;
+  const ok = await post({ action: "check", device: d2 });
+  expect(ok.status).toBe(303);
+  expect(ok.headers.get("location")).toContain(redirect);
 });
