@@ -72,6 +72,17 @@ test("a bond approaches 1 without passing it, and a record keeps only its strong
   assert.ok(bonds.some((b) => [b.a, b.b].includes(others[0]!)), "the strongest stays");
 }));
 
+test("a new pair can still grow on a record that already has twelve strong ones", () => withEngine((engine) => {
+  const hub = add(engine, "Hub", "center");
+  const old = Array.from({ length: 12 }, (_, i) => add(engine, `Spoke ${i}`, `spoke ${i}`));
+  const now = Date.now();
+  for (const id of old) for (let i = 0; i < 5; i++) engine.index.noteUsedTogether(hub, id, now);
+  const fresh = add(engine, "Fresh", "fresh");
+  for (let i = 0; i < 12; i++) engine.index.noteUsedTogether(hub, fresh, now);
+  assert.equal(inferred(engine, hub, now)[0]!.target_id, fresh);
+  assert.equal(engine.index.exportState().bonds!.length, 12);
+}));
+
 test("private and redacted records are never linked, and redacting forgets the bond", () => withEngine((engine) => {
   const a = add(engine, "Loan plan", "Mortgage interest schedule.");
   const hidden = add(engine, "Loan plan two", "Mortgage interest schedule.", { private: true });

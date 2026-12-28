@@ -60,7 +60,9 @@ export function strengthen(db: DatabaseSync, one: string, other: string, now = D
   db.prepare("INSERT OR REPLACE INTO bonds (a, b, weight, used_at) VALUES (?, ?, ?, ?)").run(a, b, left + STEP * (1 - left), now);
   const drop = db.prepare("DELETE FROM bonds WHERE a = ? AND b = ?");
   for (const id of [a, b]) {
-    bondsOf(db, id, now).forEach((bond, rank) => { if (rank >= MAX_BONDS || bond.left < FORGOTTEN) drop.run(bond.a, bond.b); });
+    // The pair just used stays whatever its rank, or a new one could never grow past twelve strong ones.
+    const others = bondsOf(db, id, now).filter((bond) => bond.a !== a || bond.b !== b);
+    others.forEach((bond, rank) => { if (rank >= MAX_BONDS - 1 || bond.left < FORGOTTEN) drop.run(bond.a, bond.b); });
   }
 }
 
