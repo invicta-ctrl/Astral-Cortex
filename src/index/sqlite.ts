@@ -56,9 +56,15 @@ export class CortexIndex {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.embeddingProvider = embeddingProvider;
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA foreign_keys = ON;");
-    this.initSchema();
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.initSchema();
+    } catch (err) {
+      // Let go of a damaged file, or Windows will not allow it to be set aside.
+      this.db.close();
+      throw err;
+    }
   }
 
   setEmbeddingProvider(provider: EmbeddingProvider): void {

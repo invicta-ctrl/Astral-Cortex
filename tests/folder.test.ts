@@ -128,7 +128,6 @@ test("move: everything arrives, the old folder stays as it was, and its programs
   const oldHome = defaultHomeDir();
   const oldLedger = readFileSync(join(oldHome, "ledger", PARTITION_FILES.self));
   const stillOpen = new CortexEngine();
-  t.after(() => stillOpen.close());
 
   const target = join(root, "vault", "99-System", "Cortex");
   const report = moveHome(target);
@@ -139,6 +138,7 @@ test("move: everything arrives, the old folder stays as it was, and its programs
   assert.ok(existsSync(join(oldHome, MOVED_MARKER)));
   assert.equal(existsSync(join(target, MOVED_MARKER)), false);
   assert.throws(() => stillOpen.append({ author_role: "self", source_platform: "manual", title: "t", content: "late" }), /Cortex has moved/);
+  stillOpen.close();
   assert.deepEqual(readdirSync(dirname(target)), ["Cortex"]);
 });
 
