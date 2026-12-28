@@ -15,3 +15,7 @@ ingest-cursors.json
 cloudflared*.yml
 cortex-*Z.zip
 cortex-settings.json
+
+# Local Cloudflare Worker config with account/database IDs and custom domain
+worker/wrangler.toml
+worker/.wrangler/

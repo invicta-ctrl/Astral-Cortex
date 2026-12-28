@@ -1,0 +1,215 @@
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import type { CortexEngine } from "../engine.js";
+import { defaultAiSessionsDir } from "../ingest/adapters/index.js";
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+function parseEnvFile(filePath: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!existsSync(filePath)) return out;
+  for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (m && !line.trim().startsWith("#")) out[m[1]!] = m[2]!.replace(/^["']|["']$/g, "");
+  }
+  return out;
+}
+
+export interface CloudSyncOptions {
+  baseUrl?: string;
+  token?: string;
+  dryRun?: boolean;
+  savedLimit?: number;
+  aiSessionsDir?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface CloudSyncReport {
+  ok: boolean;
+  dry_run: boolean;
+  pulled_from_cloud: number;
+  pushed: { engrams: number; folios: number; digests: number };
+  pending_push: { engrams: number; folios: number; digests: number };
+}
+
+/**
+ * Bidirectional sync between local Astral Cortex (hash-chained ledger + SQLite + digests)
+ * and the always-on Cloudflare Worker (D1).
+ *
+ * 1. Pulls cloud writes from /api/sync/outbox into the local cryptographic ledger (idempotent).
+ * 2. Pushes kept Engrams, Living Folios, <2KB digests, recent scrubbed session summaries, and kill-switch flags.
+ */
+export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptions = {}): Promise<CloudSyncReport> {
+  const aiSessionsDir = resolve(opts.aiSessionsDir ?? defaultAiSessionsDir());
+  const envCfg = parseEnvFile(join(aiSessionsDir, "state", "watchdog.env"));
+  const baseUrl = (opts.baseUrl ?? process.env.ASTRAL_CORTEX_CLOUD_URL ?? envCfg.ASTRAL_CORTEX_CLOUD_URL ?? "").replace(/\/+$/, "");
+  const token = opts.token ?? process.env.ASTRAL_CORTEX_TOKEN ?? envCfg.ASTRAL_CORTEX_TOKEN ?? "";
+  const dryRun = Boolean(opts.dryRun);
+  const savedLimit = opts.savedLimit ?? 300;
+  const doFetch = opts.fetchImpl ?? fetch;
+
+  if (!baseUrl) {
+    throw new Error("ASTRAL_CORTEX_CLOUD_URL is missing (set env or ai-sessions/state/watchdog.env).");
+  }
+
+  if (token.length < 32) {
+    throw new Error("ASTRAL_CORTEX_TOKEN is missing or shorter than 32 chars (set env or ai-sessions/state/watchdog.env).");
+  }
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+  // 1. PULL: Cloud outbox -> Local cryptographic ledger
+  let pulled = 0;
+  const outResp = await doFetch(`${baseUrl}/api/sync/outbox`, { headers, signal: AbortSignal.timeout(15_000) });
+  if (!outResp.ok) throw new Error(`sync outbox failed HTTP ${outResp.status}`);
+  const { items = [] } = (await outResp.json()) as {
+    items: Array<{ id: number; op: string; idempotency_key: string; payload_json: string }>;
+  };
+
+  const ackIds: number[] = [];
+  for (const item of items) {
+    const p = JSON.parse(item.payload_json) as {
+      title: string; content: string; project_slug?: string | null; tags?: string[]; shelf?: "kept" | "saved";
+    };
+    if (!dryRun) {
+      engine.ledger.withWriteLock(() => {
+        if (!engine.index.hasIdempotencyKey(item.idempotency_key)) {
+          const shelf = item.op === "save_research" || p.shelf === "kept" ? "kept" : "saved";
+          engine.append({
+            shelf,
+            author_role: "self",
+            source_platform: "manual",
+            source_app: "astral-cortex-cloud",
+            title: p.title,
+            content: p.content,
+            project_slug: p.project_slug ?? null,
+            tags: [...new Set([...(p.tags ?? []), "synced:cloud"])],
+            idempotency_key: item.idempotency_key,
+          });
+        }
+      });
+    }
+    ackIds.push(item.id);
+    pulled++;
+  }
+  if (!dryRun && ackIds.length) {
+    const ackResp = await doFetch(`${baseUrl}/api/sync/outbox/ack`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ ids: ackIds }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!ackResp.ok) throw new Error(`sync outbox ack failed HTTP ${ackResp.status}`);
+  }
+
+  // 2. DIFF: Local kept Engrams + recent scrubbed saved summaries + Folios + Digests vs Cloud manifest
+  const manResp = await doFetch(`${baseUrl}/api/sync/manifest`, { headers, signal: AbortSignal.timeout(20_000) });
+  if (!manResp.ok) throw new Error(`sync manifest failed HTTP ${manResp.status}`);
+  const remote = (await manResp.json()) as {
+    engrams: Record<string, string>;
+    folios: Record<string, string>;
+    digests: Record<string, string>;
+  };
+
+  const keptEngrams = engine.ledger.readAll().filter((e) => e.shelf === "kept" && !e.private);
+  const recentSaved = engine.ledger
+    .readAll()
+    .filter(
+      (e) =>
+        e.shelf === "saved"
+        && !e.private
+        && !e.redacted
+        && (e.author_role === "self" || e.author_role === "ai")
+        && !(e.tags ?? []).includes("layer:tool"),
+    )
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, savedLimit);
+
+  const engramsToPush: Array<{
+    engram_id: string; created_at: string; shelf: string; author_role: string;
+    source_platform: string; source_app: string; title: string; content: string;
+    project_slug: string | null; tags: string[]; redacted: boolean; sha256: string;
+  }> = [];
+
+  for (const e of [...keptEngrams, ...recentSaved]) {
+    const content = e.shelf === "saved" ? (e.content ?? "").slice(0, 800) : (e.content ?? "");
+    const hash = sha256(`${e.engram_id}\n${e.shelf}\n${e.title}\n${content}\n${e.redacted}\n${(e.tags ?? []).join(",")}`);
+    if (remote.engrams[e.engram_id] !== hash) {
+      engramsToPush.push({
+        engram_id: e.engram_id,
+        created_at: e.created_at,
+        shelf: e.shelf,
+        author_role: e.author_role,
+        source_platform: e.source_platform,
+        source_app: e.source_app ?? e.source_platform,
+        title: e.title,
+        content,
+        project_slug: e.project_slug ?? null,
+        tags: e.tags ?? [],
+        redacted: Boolean(e.redacted),
+        sha256: hash,
+      });
+    }
+  }
+
+  const foliosToPush: Array<{ project_slug: string; title: string; status: string; markdown: string; sha256: string }> = [];
+  for (const f of engine.index.listFolios()) {
+    const slug = f.project_slug ?? f.folio_id;
+    const markdown =
+      f.export_path && existsSync(f.export_path)
+        ? readFileSync(f.export_path, "utf8")
+        : `# ${f.title}\n\n` + f.sections.map((s) => `## ${s.heading}\n` + s.lines.map((l) => `- ${l.text}`).join("\n")).join("\n\n");
+    const hash = sha256(`${slug}\n${f.title}\n${f.status}\n${markdown}`);
+    if (remote.folios[slug] !== hash) {
+      foliosToPush.push({ project_slug: slug, title: f.title, status: f.status, markdown, sha256: hash });
+    }
+  }
+
+  const digestsDir = join(aiSessionsDir, "digests");
+  const digestsToPush: Array<{ name: string; content: string; sha256: string }> = [];
+  if (existsSync(digestsDir)) {
+    for (const file of readdirSync(digestsDir).filter((f) => f.endsWith(".md") || f.endsWith(".json"))) {
+      const content = readFileSync(join(digestsDir, file), "utf8");
+      const hash = sha256(content);
+      if (remote.digests[file] !== hash) {
+        digestsToPush.push({ name: file, content, sha256: hash });
+      }
+    }
+  }
+
+  const settings = {
+    reading_off: String(engine.index.getReadingOff()),
+    writing_off: String(engine.index.getWritingOff()),
+  };
+
+  let pushedEngrams = 0, pushedFolios = 0, pushedDigests = 0;
+  if (!dryRun) {
+    const pushChunk = async (payload: object) => {
+      const r = await doFetch(`${baseUrl}/api/sync/push`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw new Error(`sync push failed HTTP ${r.status}: ${await r.text()}`);
+    };
+    for (let i = 0; i < engramsToPush.length; i += 25) {
+      const batch = engramsToPush.slice(i, i + 25);
+      await pushChunk({ engrams: batch });
+      pushedEngrams += batch.length;
+    }
+    if (foliosToPush.length || digestsToPush.length || true) {
+      await pushChunk({ folios: foliosToPush, digests: digestsToPush, settings });
+      pushedFolios = foliosToPush.length;
+      pushedDigests = digestsToPush.length;
+    }
+  }
+
+  return {
+    ok: true,
+    dry_run: dryRun,
+    pulled_from_cloud: pulled,
+    pending_push: { engrams: engramsToPush.length, folios: foliosToPush.length, digests: digestsToPush.length },
+    pushed: { engrams: pushedEngrams, folios: pushedFolios, digests: pushedDigests },
+  };
+}

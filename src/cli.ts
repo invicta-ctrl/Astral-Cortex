@@ -18,6 +18,7 @@ import {
   type WatchSourceFilter,
 } from "./ingest/adapters/index.js";
 import { runAudit } from "./ingest/audit.js";
+import { syncCortexCloud } from "./sync/cloud.js";
 import { generateDigests } from "./ingest/digest.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
@@ -325,7 +326,14 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit`);
+    if (cmd === "sync-cloud") {
+      const dryRun = args.includes("--dry-run");
+      const report = await syncCortexCloud(engine, { dryRun });
+      print(report);
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud`);
   } finally {
     engine.close();
   }
