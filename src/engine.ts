@@ -113,101 +113,103 @@ export class CortexEngine {
     stale_folios: number;
     proposal: Proposal | null;
   } {
-    const selfKey = `research:${input.idempotency_key}:self`;
-    const aiKey = `research:${input.idempotency_key}:ai`;
-    const existingSelf = this.index.hasIdempotencyKey(selfKey);
-    const existingAi = this.index.hasIdempotencyKey(aiKey);
-    if (existingSelf && existingAi) {
-      return {
-        deduplicated: true,
-        self_engram_id: existingSelf,
-        ai_engram_id: existingAi,
-        secrets_scrubbed: 0,
-        stale_folios: 0,
-        proposal: null,
-      };
-    }
+    return this.ledger.withWriteLock(() => {
+      const selfKey = `research:${input.idempotency_key}:self`;
+      const aiKey = `research:${input.idempotency_key}:ai`;
+      const existingSelf = this.index.hasIdempotencyKey(selfKey);
+      const existingAi = this.index.hasIdempotencyKey(aiKey);
+      if (existingSelf && existingAi) {
+        return {
+          deduplicated: true,
+          self_engram_id: existingSelf,
+          ai_engram_id: existingAi,
+          secrets_scrubbed: 0,
+          stale_folios: 0,
+          proposal: null,
+        };
+      }
 
-    const platform = mapSourceAppToPlatform(input.source_app);
-    const baseTags = [...new Set([...(input.tags ?? []), "research", "kept"])];
+      const platform = mapSourceAppToPlatform(input.source_app);
+      const baseTags = [...new Set([...(input.tags ?? []), "research", "kept"])];
 
-    const freshBefore = input.project_slug
-      ? this.index.listFolios().filter((f) => f.project_slug === input.project_slug && f.status === "fresh").length
-      : 0;
+      const freshBefore = input.project_slug
+        ? this.index.listFolios().filter((f) => f.project_slug === input.project_slug && f.status === "fresh").length
+        : 0;
 
-    const selfEng = this.append({
-      author_role: "self",
-      shelf: "kept",
-      source_platform: platform,
-      source_app: input.source_app,
-      idempotency_key: selfKey,
-      title: input.title,
-      content: input.user_prompt,
-      project_slug: input.project_slug ?? null,
-      tags: baseTags,
-    });
-
-    const sourcesBlock = input.sources.length > 0
-      ? `\n\nSources:\n${input.sources.map((s) => `- ${s}`).join("\n")}`
-      : "";
-    const aiEng = this.append({
-      author_role: "ai",
-      shelf: "kept",
-      source_platform: platform,
-      source_app: input.source_app,
-      idempotency_key: aiKey,
-      title: input.title,
-      content: `${input.research_body}${sourcesBlock}`,
-      project_slug: input.project_slug ?? null,
-      tags: baseTags,
-      synapses: [{ target_id: selfEng.engram_id, relation: "provenance", weight: 1.0 }],
-    });
-
-    const extraStale = input.project_slug ? this.index.markFoliosStaleForProject(input.project_slug) : 0;
-    const staleFolios = Math.max(freshBefore, extraStale);
-
-    // Stage a cited HITL Folio update Proposal without touching any Folio .md file on disk
-    const targetFolioSlug = (input.project_slug ?? input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "research";
-    const proposal: Proposal = {
-      proposal_id: makeProposalId(),
-      client_id: clientId,
-      action: "update_folio",
-      status: "pending",
-      created_at: new Date().toISOString(),
-      payload: {
-        folio_id: `fol_${targetFolioSlug}`,
-        project_slug: input.project_slug ?? null,
+      const selfEng = this.append({
+        author_role: "self",
+        shelf: "kept",
+        source_platform: platform,
+        source_app: input.source_app,
+        idempotency_key: selfKey,
         title: input.title,
-        sections: [
-          {
-            id: "research-prompt",
-            heading: "Owner Question",
-            author_scope: "self",
-            lines: [{ text: selfEng.title, citations: [selfEng.engram_id] }],
-          },
-          {
-            id: "research-findings",
-            heading: "AI Research Findings",
-            author_scope: "ai",
-            lines: [{ text: `${aiEng.title} (${input.sources.length} source(s))`, citations: [aiEng.engram_id] }],
-          },
-        ],
-      },
-    };
-    this.index.saveProposal(proposal);
+        content: input.user_prompt,
+        project_slug: input.project_slug ?? null,
+        tags: baseTags,
+      });
 
-    const totalScrubbed =
-      (selfEng.redaction_summary?.secrets_scrubbed ?? 0) +
-      (aiEng.redaction_summary?.secrets_scrubbed ?? 0);
+      const sourcesBlock = input.sources.length > 0
+        ? `\n\nSources:\n${input.sources.map((s) => `- ${s}`).join("\n")}`
+        : "";
+      const aiEng = this.append({
+        author_role: "ai",
+        shelf: "kept",
+        source_platform: platform,
+        source_app: input.source_app,
+        idempotency_key: aiKey,
+        title: input.title,
+        content: `${input.research_body}${sourcesBlock}`,
+        project_slug: input.project_slug ?? null,
+        tags: baseTags,
+        synapses: [{ target_id: selfEng.engram_id, relation: "provenance", weight: 1.0 }],
+      });
 
-    return {
-      deduplicated: false,
-      self_engram_id: selfEng.engram_id,
-      ai_engram_id: aiEng.engram_id,
-      secrets_scrubbed: totalScrubbed,
-      stale_folios: staleFolios,
-      proposal,
-    };
+      const extraStale = input.project_slug ? this.index.markFoliosStaleForProject(input.project_slug) : 0;
+      const staleFolios = Math.max(freshBefore, extraStale);
+
+      // Stage a cited HITL Folio update Proposal without touching any Folio .md file on disk
+      const targetFolioSlug = (input.project_slug ?? input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "research";
+      const proposal: Proposal = {
+        proposal_id: makeProposalId(),
+        client_id: clientId,
+        action: "update_folio",
+        status: "pending",
+        created_at: new Date().toISOString(),
+        payload: {
+          folio_id: `fol_${targetFolioSlug}`,
+          project_slug: input.project_slug ?? null,
+          title: input.title,
+          sections: [
+            {
+              id: "research-prompt",
+              heading: "Owner Question",
+              author_scope: "self",
+              lines: [{ text: selfEng.title, citations: [selfEng.engram_id] }],
+            },
+            {
+              id: "research-findings",
+              heading: "AI Research Findings",
+              author_scope: "ai",
+              lines: [{ text: `${aiEng.title} (${input.sources.length} source(s))`, citations: [aiEng.engram_id] }],
+            },
+          ],
+        },
+      };
+      this.index.saveProposal(proposal);
+
+      const totalScrubbed =
+        (selfEng.redaction_summary?.secrets_scrubbed ?? 0) +
+        (aiEng.redaction_summary?.secrets_scrubbed ?? 0);
+
+      return {
+        deduplicated: false,
+        self_engram_id: selfEng.engram_id,
+        ai_engram_id: aiEng.engram_id,
+        secrets_scrubbed: totalScrubbed,
+        stale_folios: staleFolios,
+        proposal,
+      };
+    });
   }
 
   /**
@@ -247,57 +249,60 @@ export class CortexEngine {
 
       const contentHash = sha256Hex(normalizedContent);
       const idempKey = `session:${input.session_id}:${turn.turn_index}:${contentHash}`;
-      const existingId = this.index.hasIdempotencyKey(idempKey);
-      if (existingId) {
-        skippedDuplicates++;
-        prevEngramId = existingId;
-        linkedKeptAnchor = true;
-        continue;
-      }
 
-      const synapses: Array<{ target_id: string; relation: "authored" | "provenance" | "inferred"; weight: number }> = [];
-      if (prevEngramId) {
-        synapses.push({
-          target_id: prevEngramId,
-          relation: turn.author_role === "self" ? "authored" : "provenance",
-          weight: 1.0,
-        });
-      }
-      if (!linkedKeptAnchor && keptAnchors.length > 0) {
-        for (const targetId of keptAnchors) {
-          synapses.push({ target_id: targetId, relation: "inferred", weight: 0.4 });
+      this.ledger.withWriteLock(() => {
+        const existingId = this.index.hasIdempotencyKey(idempKey);
+        if (existingId) {
+          skippedDuplicates++;
+          prevEngramId = existingId;
+          linkedKeptAnchor = true;
+          return;
         }
-        linkedKeptAnchor = true;
-      }
 
-      const hasExplicitLayer = (turn.tags ?? []).some((t) => t.startsWith("layer:"));
-      const isCompactTool = turn.author_role === "other" && normalizedContent.startsWith("[Tool:");
-      const defaultLayer = isCompactTool ? "layer:tool" : "layer:ai-session";
-      const tags = normalizeTags([
-        ...(hasExplicitLayer ? [] : [defaultLayer]),
-        ...(turn.tags ?? []),
-        srcTag,
-        sessTag,
-      ]);
+        const synapses: Array<{ target_id: string; relation: "authored" | "provenance" | "inferred"; weight: number }> = [];
+        if (prevEngramId) {
+          synapses.push({
+            target_id: prevEngramId,
+            relation: turn.author_role === "self" ? "authored" : "provenance",
+            weight: 1.0,
+          });
+        }
+        if (!linkedKeptAnchor && keptAnchors.length > 0) {
+          for (const targetId of keptAnchors) {
+            synapses.push({ target_id: targetId, relation: "inferred", weight: 0.4 });
+          }
+          linkedKeptAnchor = true;
+        }
 
-      const eng = this.append({
-        author_role: turn.author_role,
-        shelf: "saved",
-        source_platform: platform,
-        source_app: input.source_app,
-        source_conversation_id: input.session_id,
-        idempotency_key: idempKey,
-        title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
-        content: normalizedContent,
-        created_at: turn.occurred_at,
-        project_slug: input.project_slug ?? null,
-        tags,
-        synapses,
+        const hasExplicitLayer = (turn.tags ?? []).some((t) => t.startsWith("layer:"));
+        const isCompactTool = turn.author_role === "other" && normalizedContent.startsWith("[Tool:");
+        const defaultLayer = isCompactTool ? "layer:tool" : "layer:ai-session";
+        const tags = normalizeTags([
+          ...(hasExplicitLayer ? [] : [defaultLayer]),
+          ...(turn.tags ?? []),
+          srcTag,
+          sessTag,
+        ]);
+
+        const eng = this.append({
+          author_role: turn.author_role,
+          shelf: "saved",
+          source_platform: platform,
+          source_app: input.source_app,
+          source_conversation_id: input.session_id,
+          idempotency_key: idempKey,
+          title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
+          content: normalizedContent,
+          created_at: turn.occurred_at,
+          project_slug: input.project_slug ?? null,
+          tags,
+          synapses,
+        });
+
+        prevEngramId = eng.engram_id;
+        ingestedIds.push(eng.engram_id);
+        secretsScrubbed += eng.redaction_summary?.secrets_scrubbed ?? 0;
       });
-
-      prevEngramId = eng.engram_id;
-      ingestedIds.push(eng.engram_id);
-      secretsScrubbed += eng.redaction_summary?.secrets_scrubbed ?? 0;
     }
 
     return {

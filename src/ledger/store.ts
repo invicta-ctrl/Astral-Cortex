@@ -52,6 +52,7 @@ export function countWords(text: string): number {
 
 export class PartitionedLedger {
   private readonly cipher: AtRestCipher;
+  private lockDepth = 0;
 
   /** With no folder it can only parse and check partition text, for example from an archive. */
   constructor(private readonly ledgerDir: string | null, keyRef: string | null = null) {
@@ -91,8 +92,17 @@ export class PartitionedLedger {
     return null;
   }
 
-  private withLedgerLock<T>(fn: () => T): T {
+  /** Re-entrant cross-process write lock guarding ledger + index critical sections. */
+  withWriteLock<T>(fn: () => T): T {
     if (!this.ledgerDir) return fn();
+    if (this.lockDepth > 0) {
+      this.lockDepth++;
+      try {
+        return fn();
+      } finally {
+        this.lockDepth--;
+      }
+    }
     const lockPath = join(this.ledgerDir, ".append.lock");
     const deadline = Date.now() + 15_000;
     const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
@@ -131,9 +141,11 @@ export class PartitionedLedger {
         Atomics.wait(sleepBuf, 0, 0, 15);
       }
     }
+    this.lockDepth++;
     try {
       return fn();
     } finally {
+      this.lockDepth--;
       try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
     }
   }
@@ -168,7 +180,7 @@ export class PartitionedLedger {
   }
 
   append(input: AppendEngramInput): Engram {
-    return this.withLedgerLock(() => {
+    return this.withWriteLock(() => {
       const prevHash = this.readLastEnvelopeHash(input.author_role);
 
       if (input.version_of) {

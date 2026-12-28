@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -416,6 +416,64 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       assert.equal(existsSync(lockPath), false, "lock file must be cleaned up after run");
     } finally {
       engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles 2 parallel overlapping ingest-hook writers with 0 lock/UNIQUE errors, 0 duplicates, and valid chains", async () => {
+    const { dir, homeDir, dbPath, stateDir, engine } = makeTempEngine();
+    engine.close();
+    const cliPath = resolve(import.meta.dirname, "..", "src", "cli.js");
+    const env = {
+      ...process.env,
+      ASTRAL_CORTEX_HOME: homeDir,
+      ASTRAL_CORTEX_DB: dbPath,
+      ASTRAL_ROUTER_MODE: "off",
+    };
+
+    const sharedTurns = Array.from({ length: 12 }, (_, idx) => ({
+      turn_index: idx,
+      author_role: idx % 2 === 0 ? "self" : "ai",
+      content: `Concurrent turn #${idx} verifying idempotency and hash-chain safety.`,
+      occurred_at: `2026-12-28T07:00:${String(idx).padStart(2, "0")}Z`,
+    }));
+    const payload = JSON.stringify({
+      session_id: "concurrent-sess-1",
+      project_slug: "concurrency-test",
+      turns: sharedTurns,
+    });
+
+    const runChild = () =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+        const child = spawn(
+          process.execPath,
+          [cliPath, "ingest-hook", "--source", "claude-code", "--state-dir", stateDir],
+          { env, stdio: ["pipe", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+        child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+        child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+        child.stdin.end(payload);
+      });
+
+    try {
+      const [r1, r2] = await Promise.all([runChild(), runChild()]);
+      assert.equal(r1.code, 0, `Child 1 failed: ${r1.stderr}`);
+      assert.equal(r2.code, 0, `Child 2 failed: ${r2.stderr}`);
+      assert.ok(!/database is locked|UNIQUE constraint failed/i.test(r1.stderr), `Child 1 stderr error: ${r1.stderr}`);
+      assert.ok(!/database is locked|UNIQUE constraint failed/i.test(r2.stderr), `Child 2 stderr error: ${r2.stderr}`);
+
+      const check = new CortexEngine({ homeDir, dbPath, routerMode: "off" });
+      try {
+        const verify = check.verifyChains();
+        assert.ok(verify.every((p) => p.valid), `Hash chain invalid: ${JSON.stringify(verify)}`);
+        assert.equal(check.index.getCounts().total, sharedTurns.length, "Must have zero duplicate Engrams");
+      } finally {
+        check.close();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
