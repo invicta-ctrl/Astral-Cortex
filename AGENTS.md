@@ -9,6 +9,6 @@
 
 ## Boundaries & Security
 - Conforms strictly to frozen `..\contracts\CORTEX_CONTRACT.md` (`v1.2.0`).
-- Runtime SQLite/NDJSON data stays strictly outside Git in `%LOCALAPPDATA%\Astral\Cortex\`.
+- Runtime data stays strictly outside Git. The records live in the folder the owner chose (`cortex home`; default `%LOCALAPPDATA%\Astral\Cortex\`), which may be inside the vault. The SQLite index always stays in `%LOCALAPPDATA%\Astral\Cortex\index\`.
 - Desktop IPC (`cortex ipc`) runs strictly over local child-process `stdio` JSON-RPC 2.0 (zero open localhost TCP ports).
 - Use `folio` everywhere; never use forbidden legacy tool names in paths, filenames, or shell commands.

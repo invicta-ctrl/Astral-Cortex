@@ -7,3 +7,6 @@ dist/
 .env
 .env.*
 tmp/
+*.ndjson
+cortex-*Z.zip
+cortex-settings.json

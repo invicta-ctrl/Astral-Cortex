@@ -41,4 +41,27 @@ npm test
 node dist/src/cli.js status
 ```
 
+## Where the records live
+Cortex keeps its records in one folder that you choose. The MCP server, the command line and `cortex ipc` all use it.
+
+| Command | What it does |
+| --- | --- |
+| `cortex home` | Shows the folder, what chose it, and where the search index is |
+| `cortex home move "<new folder>"` | Copies the records to a new or empty folder, checks every file, hash chain and count, then switches. The old folder stays |
+| `cortex home use "<folder>"` | Switches without moving: to an existing Cortex folder or an empty one |
+| `cortex home catch-up "<old folder>"` | Brings over records that a program still open during a move wrote to the old folder. Safe to repeat |
+| `cortex export "<archive folder>" [--vault "<vault>"]` | Writes one dated, checked `.zip`: records, proofs, folios, proposals, activity log and switches, plus the whole vault if you name it |
+| `cortex restore "<archive.zip>" "<empty folder>"` | Restores the records and rebuilds the index |
+| `cortex restore "<archive.zip>" --vault "<empty folder>"` | Restores the vault too, with the Cortex folder back in its place inside it |
+| `cortex rebuild-index` | Rebuilds the search index from the records |
+
+(`cortex` here is `node dist/src/cli.js`.)
+
+- The choice is saved in `%LOCALAPPDATA%\Astral\cortex-settings.json`. `ASTRAL_CORTEX_HOME` wins over it when set, and without either the folder is `%LOCALAPPDATA%\Astral\Cortex`.
+- The search index stays under `%LOCALAPPDATA%\Astral\Cortex\index`, never in the chosen folder, so that folder can be inside a Markdown vault or a synced folder. The index is rebuildable and never goes into an archive.
+- Restart programs that have Cortex open after a move. This version refuses to write to a folder that has been moved away from. An older one keeps writing there, which is what `catch-up` is for.
+- If the chosen folder is missing, Cortex stops with a message instead of starting an empty one.
+- **Google Drive:** export into a folder that Google Drive for desktop syncs. Only finished archives get the `.zip` name.
+- Archives are not encrypted unless the records are. Records written with a `dpapi:` key open only for the Windows account that wrote them, and `export` warns about that.
+
 See [SECURITY.md](SECURITY.md) for security boundaries and reporting.

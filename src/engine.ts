@@ -8,6 +8,7 @@ import type {
   SourcePlatform,
 } from "./types.js";
 import { ensureCortexDirs, resolveCortexConfig } from "./config.js";
+import { assertNotMoved } from "./home.js";
 import { sha256Hex } from "./ledger/crypto.js";
 import { makeProposalId } from "./ledger/ulid.js";
 import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult } from "./ledger/store.js";
@@ -37,6 +38,7 @@ export class CortexEngine {
   }
 
   append(input: AppendEngramInput): Engram {
+    assertNotMoved(this.config.homeDir);
     const titleScrub = scrubSecrets(input.title);
     const bodyScrub = scrubSecrets(input.content);
     const types = [...new Set([...titleScrub.summary.types, ...bodyScrub.summary.types])].sort();
@@ -53,6 +55,7 @@ export class CortexEngine {
   }
 
   redact(engramId: string): Engram {
+    assertNotMoved(this.config.homeDir);
     const updated = this.ledger.redact(engramId);
     this.index.markRedacted(engramId);
     return updated;
@@ -63,6 +66,7 @@ export class CortexEngine {
     platform: "chatgpt" | "claude" | "gemini",
     projectSlug: string | null = null,
   ): Promise<IngestReport> {
+    assertNotMoved(this.config.homeDir);
     return ingestOfficialExport(archivePath, platform, this.ledger, {
       project_slug: projectSlug,
       onEngram: (eng) => this.index.indexEngram(eng),
@@ -70,6 +74,7 @@ export class CortexEngine {
   }
 
   anchorBatch(engramIds?: string[]): MerkleBatchResult {
+    assertNotMoved(this.config.homeDir);
     const targets = engramIds
       ? engramIds.map((id) => this.ledger.getById(id)).filter((e): e is Engram => Boolean(e))
       : this.ledger.readAll();

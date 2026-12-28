@@ -40,6 +40,14 @@ export interface SearchHit {
   score: number;
 }
 
+/** Everything the index holds that the ledger does not, so an archive or a move can carry it. */
+export interface IndexState {
+  folios: Folio[];
+  proposals: Proposal[];
+  audit: Array<Omit<AuditEntry, "id">>;
+  settings: Record<string, string>;
+}
+
 export class CortexIndex {
   private readonly db: DatabaseSync;
   private embeddingProvider: EmbeddingProvider;
@@ -176,6 +184,41 @@ export class CortexIndex {
     }
     if (!pNames.has("decided_at")) {
       this.db.exec("ALTER TABLE proposals ADD COLUMN decided_at TEXT;");
+    }
+  }
+
+  exportState(): IndexState {
+    const settings = this.db.prepare("SELECT key, value FROM settings").all() as Array<Record<string, unknown>>;
+    return {
+      folios: this.listFolios(),
+      proposals: this.listProposals(),
+      audit: this.listAudit(Number.MAX_SAFE_INTEGER).reverse().map(({ id: _id, ...entry }) => entry),
+      settings: Object.fromEntries(settings.map((r) => [String(r.key), String(r.value)])),
+    };
+  }
+
+  /** Replaces the searchable records with the ledger's, and optionally the state beside them, in one step. */
+  rebuild(engrams: Engram[], state?: IndexState): void {
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const next = state ?? this.exportState();
+      this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM synapses;");
+      for (const e of engrams) this.indexEngram(e);
+      this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0);");
+      if (state) this.db.exec("DELETE FROM folios;");
+      // Folios last: indexing their project's records marks them stale.
+      for (const f of next.folios) this.saveFolio(f);
+      if (state) {
+        this.db.exec("DELETE FROM proposals; DELETE FROM agent_audit; DELETE FROM settings;");
+        for (const p of state.proposals) this.saveProposal(p);
+        for (const a of state.audit) this.logAudit(a);
+        for (const [k, v] of Object.entries(state.settings)) this.setSetting(k, v);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
     }
   }
 

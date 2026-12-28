@@ -180,8 +180,11 @@ export interface IngestSessionInput {
   turns: SessionTurnInput[];
 }
 
+export type HomeSource = "override" | "environment" | "setting" | "default";
+
 export interface CortexConfig {
   homeDir: string;
+  homeSource: HomeSource;
   ledgerDir: string;
   proofsDir: string;
   dbPath: string;
