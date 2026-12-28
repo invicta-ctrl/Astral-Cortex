@@ -101,6 +101,11 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (cmd === "topics") {
+      print(engine.index.getReadingOff() ? { error: "READING_OFF" } : engine.index.topics());
+      return;
+    }
+
     if (cmd === "ingest") {
       const [platform, archivePath, projectSlug] = args;
       if (!platform || !archivePath || !["chatgpt", "claude", "gemini"].includes(platform)) {
@@ -144,7 +149,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, ingest, ingest-hook`);
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook`);
   } finally {
     engine.close();
   }

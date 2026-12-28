@@ -35,8 +35,14 @@ export interface PolicyResponse<T = unknown> {
   data?: T;
 }
 
+/** Records opened within this time of each other count as used together. */
+const SITTING_MS = 30 * 60_000;
+const SITTING_RECORDS = 4;
+
 export class McpPolicyService {
   private readonly ipcLog: IpcEnvelope[] = [];
+  /** The last records each client opened, in memory only. */
+  private readonly opened = new Map<string, Array<{ id: string; at: number }>>();
 
   constructor(
     private readonly config: CortexConfig,
@@ -121,6 +127,19 @@ export class McpPolicyService {
     });
   }
 
+  /**
+   * Opening a record ties it to the few opened just before. Being listed in a search does not count, or whatever is found
+   * often would be tied to everything. Nothing is learned while writing is off.
+   */
+  private learnFromOpening(ctx: ClientContext, id: string): void {
+    if (this.index.getWritingOff()) return;
+    const now = Date.now();
+    const recent = (this.opened.get(ctx.client_id) ?? []).filter((o) => o.id !== id && now - o.at < SITTING_MS);
+    const again = this.opened.get(ctx.client_id)?.at(-1)?.id === id;
+    if (!again) for (const o of recent) this.index.noteUsedTogether(o.id, id, now);
+    this.opened.set(ctx.client_id, [...recent, { id, at: now }].slice(-SITTING_RECORDS));
+  }
+
   // --- Group 1: Search & Retrieve (read) ---
   search(
     ctx: ClientContext,
@@ -142,6 +161,7 @@ export class McpPolicyService {
       return { ok: false, error: "NOT_FOUND_OR_RESTRICTED", message: "Engram not found, private, or redacted." };
     }
     this.recordAllow(ctx, "cortex_get_engram", [engramId]);
+    this.learnFromOpening(ctx, engramId);
     return { ok: true, data: row };
   }
 

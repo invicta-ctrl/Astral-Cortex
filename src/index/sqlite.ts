@@ -15,6 +15,7 @@ import type {
   SpineSnapshotResponse,
   SynapseRelation,
 } from "../types.js";
+import { alike, initLearning, strengthen, topicsOf, usedWith, type TopicGroup } from "./learning.js";
 import { cosineSimilarity, NullEmbeddingProvider, type EmbeddingProvider } from "./embeddings.js";
 
 export interface SearchQuery {
@@ -46,7 +47,12 @@ export interface IndexState {
   proposals: Proposal[];
   audit: Array<Omit<AuditEntry, "id">>;
   settings: Record<string, string>;
+  /** Learned from use, so it cannot be worked out again. Missing in archives made before it existed. */
+  bonds?: Array<{ a: string; b: string; weight: number; used_at: number }>;
 }
+
+/** Links the index suggests beside the ones in the records. */
+const MAX_LEARNED = 5;
 
 export class CortexIndex {
   private readonly db: DatabaseSync;
@@ -166,6 +172,7 @@ export class CortexIndex {
       );
     `);
     this.ensureV11Columns();
+    initLearning(this.db);
   }
 
   private ensureV11Columns(): void {
@@ -200,6 +207,7 @@ export class CortexIndex {
       proposals: this.listProposals(),
       audit: this.listAudit(Number.MAX_SAFE_INTEGER).reverse().map(({ id: _id, ...entry }) => entry),
       settings: Object.fromEntries(settings.map((r) => [String(r.key), String(r.value)])),
+      bonds: this.db.prepare("SELECT a, b, weight, used_at FROM bonds").all() as unknown as NonNullable<IndexState["bonds"]>,
     };
   }
 
@@ -220,6 +228,9 @@ export class CortexIndex {
         for (const p of state.proposals) this.saveProposal(p);
         for (const a of state.audit) this.logAudit(a);
         for (const [k, v] of Object.entries(state.settings)) this.setSetting(k, v);
+        this.db.exec("DELETE FROM bonds;");
+        const bond = this.db.prepare("INSERT OR REPLACE INTO bonds (a, b, weight, used_at) VALUES (?, ?, ?, ?)");
+        for (const b of state.bonds ?? []) bond.run(b.a, b.b, b.weight, b.used_at);
       }
       this.db.exec("COMMIT;");
     } catch (err) {
@@ -236,6 +247,7 @@ export class CortexIndex {
   }
 
   indexEngram(engram: Engram): void {
+    const known = this.db.prepare("SELECT 1 FROM engrams WHERE engram_id = ?").get(engram.engram_id);
     const upsert = this.db.prepare(`
       INSERT INTO engrams (
         engram_id, created_at, author_role, shelf, source_platform, source_app,
@@ -273,8 +285,9 @@ export class CortexIndex {
       engram.crypto.envelope_hash,
     );
 
-    // Keep FTS5 strictly free of redacted or private payloads
-    this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engram.engram_id);
+    // Keep FTS5 strictly free of redacted or private payloads. Finding a row there by its ID reads the whole table, so a new
+    // record, which has none, skips it.
+    if (known) this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engram.engram_id);
     if (!engram.redacted && !engram.private && engram.content !== null) {
       this.db
         .prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
@@ -310,6 +323,17 @@ export class CortexIndex {
     this.db.prepare("UPDATE engrams SET content = NULL, redacted = 1 WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM bonds WHERE a = ?1 OR b = ?1").run(engramId);
+  }
+
+  /** Two records were opened in one sitting. */
+  noteUsedTogether(one: string, other: string, now?: number): void {
+    strengthen(this.db, one, other, now);
+  }
+
+  /** What the newest kept records are about, by the words they share. */
+  topics(): TopicGroup[] {
+    return topicsOf(this.db);
   }
 
   /**
@@ -456,7 +480,24 @@ export class CortexIndex {
     return row ?? null;
   }
 
-  getNeighbors(engramId: string, relation?: SynapseRelation): GraphEdge[] {
+  /**
+   * The links in the records, then at most five learned ones, marked `inferred`: used together first, then about the same
+   * thing. Learned links are never written to the ledger.
+   */
+  getNeighbors(engramId: string, relation?: SynapseRelation, now?: number): GraphEdge[] {
+    const written = this.writtenNeighbors(engramId, relation);
+    if (relation && relation !== "inferred") return written;
+    const seen = new Set([engramId, ...this.writtenNeighbors(engramId).flatMap((e) => [e.source_id, e.target_id])]);
+    const learned: GraphEdge[] = [];
+    for (const { engram_id, weight } of [...usedWith(this.db, engramId, MAX_LEARNED, now), ...alike(this.db, engramId, MAX_LEARNED * 2)]) {
+      if (seen.has(engram_id) || learned.length === MAX_LEARNED) continue;
+      seen.add(engram_id);
+      learned.push({ source_id: engramId, target_id: engram_id, relation: "inferred", weight });
+    }
+    return [...written, ...learned];
+  }
+
+  private writtenNeighbors(engramId: string, relation?: SynapseRelation): GraphEdge[] {
     const relClause = relation ? "AND s.relation = ?" : "";
     const params = relation ? [engramId, engramId, relation] : [engramId, engramId];
     const rows = this.db
