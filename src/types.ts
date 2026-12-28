@@ -176,6 +176,7 @@ export interface SessionTurnInput {
 
 export interface IngestSessionInput {
   session_id: string;
+  parent_session_id?: string | null;
   source_app: string;
   source_platform?: SourcePlatform;
   project_slug?: string | null;

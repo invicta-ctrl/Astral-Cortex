@@ -32,6 +32,7 @@ export function createCortexMcpServer(
       source_app: z.string().optional(),
       tag: z.string().optional(),
       include_tools: z.boolean().optional(),
+      include_subagents: z.boolean().optional(),
       mode: z.enum(["compact", "full"]).optional(),
       from: z.string().optional(),
       to: z.string().optional(),

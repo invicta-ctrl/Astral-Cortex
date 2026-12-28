@@ -194,6 +194,7 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
           if (!dryRun && chunk.turns.length > 0) {
             const res = engine.ingestSession({
               session_id: chunk.session_id,
+              parent_session_id: chunk.parent_session_id,
               source_app: chunk.source_app,
               source_platform: chunk.source_platform,
               project_slug: chunk.project_slug,

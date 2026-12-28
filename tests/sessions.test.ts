@@ -11,6 +11,7 @@ import {
   GeminiCliAdapter,
   runIngestWatch,
 } from "../src/ingest/adapters/index.js";
+import { runAudit } from "../src/ingest/audit.js";
 import { generateDigests } from "../src/ingest/digest.js";
 
 function makeTempEngine() {
@@ -478,7 +479,106 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
     }
   });
 
-  it("Zero-token / zero-billing static guard: adapters, digest, and CLI ingest paths have zero LLM/network/CLI calls", () => {
+  it("captures Claude Code subagent JSONL as author_role=ai with layer:subagent, links parent, and guards truncated trailing JSONL lines", () => {
+    const { dir, stateDir, engine } = makeTempEngine();
+    try {
+      const parentUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const projDir = join(dir, "claude-sub", "proj-x");
+      const subDir = join(projDir, parentUuid, "subagents");
+      mkdirSync(subDir, { recursive: true });
+
+      // Parent session transcript
+      const parentFile = join(projDir, `${parentUuid}.jsonl`);
+      writeFileSync(
+        parentFile,
+        JSON.stringify({
+          type: "user",
+          sessionId: parentUuid,
+          cwd: "D:\\Documents\\Projects\\sub-demo",
+          timestamp: "2026-12-28T08:00:00Z",
+          message: { role: "user", content: "Delegate research to a subagent." },
+        }) + "\n",
+        "utf8",
+      );
+
+      // Subagent transcript with isSidechain: true AND a truncated trailing line
+      const subFile = join(subDir, "agent-abc123.jsonl");
+      const line1 = JSON.stringify({
+        isSidechain: true,
+        agentId: "abc123",
+        sessionId: parentUuid,
+        type: "user",
+        timestamp: "2026-12-28T08:00:02Z",
+        message: { role: "user", content: "You are the subagent researcher. Inspect module X." },
+      });
+      const line2 = JSON.stringify({
+        isSidechain: true,
+        agentId: "abc123",
+        sessionId: parentUuid,
+        type: "assistant",
+        timestamp: "2026-12-28T08:00:05Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Module X verified cleanly." }] },
+      });
+      const truncatedLine3 = '{"isSidechain":true,"agentId":"abc123","type":"assistant","message":{"role":"assistant","content":"Truncated';
+      writeFileSync(subFile, [line1, line2, truncatedLine3].join("\n"), "utf8");
+
+      const adapter = new ClaudeCodeAdapter(join(dir, "claude-sub"));
+      const r1 = runIngestWatch(engine, { source: "claude", stateDir, adapters: [adapter] });
+      assert.equal(r1.files_parsed, 2);
+      assert.equal(r1.turns_ingested, 3); // 1 parent self + 2 subagent ai (truncated line 3 held back)
+
+      // Subagent user prompt MUST be author_role="ai" (never pollute engrams_self.ndjson)
+      const selfRows = engine.ledger.readPartition("self");
+      assert.equal(selfRows.length, 1, "Subagent prompts must NOT enter engrams_self.ndjson");
+      const aiRows = engine.ledger.readPartition("ai");
+      assert.equal(aiRows.length, 2);
+      assert.ok(aiRows.every((r) => r.tags.includes("layer:subagent")));
+      assert.ok(aiRows.every((r) => r.source_conversation_id === `${parentUuid}:sub:abc123`));
+      assert.ok(
+        aiRows[0]!.synapses.some((s) => s.target_id === selfRows[0]!.engram_id && s.relation === "inferred" && s.weight === 0.5),
+        "Subagent first turn must link back to parent session latest Engram",
+      );
+
+      // Now finish writing line 3 and sweep again -> must pick up line 3 without duplicating lines 1 & 2
+      const completeLine3 = JSON.stringify({
+        isSidechain: true,
+        agentId: "abc123",
+        sessionId: parentUuid,
+        type: "assistant",
+        timestamp: "2026-12-28T08:00:08Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Final flushed subagent summary." }] },
+      });
+      writeFileSync(subFile, [line1, line2, completeLine3].join("\n") + "\n", "utf8");
+      const r2 = runIngestWatch(engine, { source: "claude", stateDir, adapters: [adapter] });
+      assert.equal(r2.turns_ingested, 1, "Flushed trailing line must be captured on next sweep");
+      assert.equal(r2.skipped_duplicates, 0);
+
+      // cortex audit reports accuracy_ok: true and subagents_tracked: 1
+      const auditOk = runAudit(engine, { stateDir, adapters: [adapter] });
+      assert.equal(auditOk.accuracy_ok, true, `Unexpected audit issues: ${auditOk.issues.join("; ")}`);
+      assert.equal(auditOk.chains_valid, true);
+      assert.equal(auditOk.subagents_tracked, 1);
+      assert.equal(auditOk.issues.length, 0);
+
+      // Inject a stale cursor (>20m old file lagging behind cursor) & kept-shelf leak -> audit detects both
+      engine.append({
+        author_role: "ai",
+        shelf: "kept",
+        source_platform: "claude",
+        title: "Leaked saved tag on kept shelf",
+        content: "Should trigger kept_leaks audit failure.",
+        tags: ["layer:subagent"],
+      });
+      const auditBad = runAudit(engine, { stateDir, adapters: [adapter] });
+      assert.equal(auditBad.accuracy_ok, false);
+      assert.ok(auditBad.issues.some((i) => i.includes("shelf='kept'")));
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Zero-token / zero-billing static guard: adapters, digest, audit, and CLI ingest paths have zero LLM/network/CLI calls", () => {
     const repoRoot = resolve(import.meta.dirname, "..", "..");
     const filesToCheck = [
       join(repoRoot, "src", "ingest", "adapters", "types.ts"),
@@ -488,6 +588,7 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       join(repoRoot, "src", "ingest", "adapters", "antigravity.ts"),
       join(repoRoot, "src", "ingest", "adapters", "index.ts"),
       join(repoRoot, "src", "ingest", "digest.ts"),
+      join(repoRoot, "src", "ingest", "audit.ts"),
       join(repoRoot, "src", "cli.ts"),
     ];
 

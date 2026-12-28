@@ -234,6 +234,10 @@ export class CortexEngine {
     const keptAnchors = input.project_slug
       ? this.index.getKeptAnchorIdsForProject(input.project_slug, 3)
       : [];
+    const parentAnchorId = input.parent_session_id
+      ? this.index.getLatestEngramIdForSession(input.parent_session_id)
+      : null;
+    let linkedParentAnchor = false;
 
     const sorted = [...input.turns].sort((a, b) => a.turn_index - b.turn_index);
     const sessTag = shortSessionTag(input.session_id);
@@ -256,6 +260,7 @@ export class CortexEngine {
           skippedDuplicates++;
           prevEngramId = existingId;
           linkedKeptAnchor = true;
+          linkedParentAnchor = true;
           return;
         }
 
@@ -266,6 +271,10 @@ export class CortexEngine {
             relation: turn.author_role === "self" ? "authored" : "provenance",
             weight: 1.0,
           });
+        }
+        if (!linkedParentAnchor && parentAnchorId) {
+          synapses.push({ target_id: parentAnchorId, relation: "inferred", weight: 0.5 });
+          linkedParentAnchor = true;
         }
         if (!linkedKeptAnchor && keptAnchors.length > 0) {
           for (const targetId of keptAnchors) {

@@ -19,6 +19,7 @@ export interface AdapterTurn {
 
 export interface ParsedSessionChunk {
   session_id: string;
+  parent_session_id?: string | null;
   source_platform: SourcePlatform;
   source_app: string;
   project_slug: string | null;

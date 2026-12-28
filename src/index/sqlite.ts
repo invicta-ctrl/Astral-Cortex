@@ -26,6 +26,7 @@ export interface SearchQuery {
   source_app?: string;
   tag?: string;
   include_tools?: boolean;
+  include_subagents?: boolean;
   mode?: "compact" | "full";
   from?: string;
   to?: string;
@@ -395,6 +396,9 @@ export class CortexIndex {
     if (!q.include_tools && q.author_role !== "other") {
       conditions.push("e.tags_json NOT LIKE '%\"layer:tool\"%'");
     }
+    if (q.include_subagents === false) {
+      conditions.push("e.tags_json NOT LIKE '%\"layer:subagent\"%'");
+    }
     if (q.from) {
       conditions.push("e.created_at >= ?");
       params.push(q.from);
@@ -516,6 +520,61 @@ export class CortexIndex {
       `)
       .all(projectSlug, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => String(r.engram_id));
+  }
+
+  getLatestEngramIdForSession(sessionId: string): string | null {
+    const row = this.db
+      .prepare(`
+        SELECT engram_id
+        FROM engrams
+        WHERE source_conversation_id = ? AND private = 0 AND redacted = 0
+        ORDER BY created_at DESC
+        LIMIT 1
+      `)
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? String(row.engram_id) : null;
+  }
+
+  getAuditIndexSummary(): {
+    engrams_total: number;
+    engrams_kept: number;
+    engrams_saved: number;
+    kept_leaks: number;
+    by_source: Record<string, number>;
+  } {
+    const counts = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN shelf = 'kept' THEN 1 ELSE 0 END) AS kept,
+          SUM(CASE WHEN shelf = 'saved' THEN 1 ELSE 0 END) AS saved,
+          SUM(CASE WHEN shelf = 'kept' AND (
+            tags_json LIKE '%"layer:ai-session"%' OR
+            tags_json LIKE '%"layer:tool"%' OR
+            tags_json LIKE '%"layer:subagent"%'
+          ) THEN 1 ELSE 0 END) AS leaks
+        FROM engrams
+      `)
+      .get() as Record<string, unknown>;
+
+    const srcRows = this.db
+      .prepare(`
+        SELECT COALESCE(source_app, source_platform) AS src, COUNT(*) AS cnt
+        FROM engrams
+        GROUP BY src
+        ORDER BY cnt DESC
+      `)
+      .all() as Array<Record<string, unknown>>;
+    const bySource: Record<string, number> = {};
+    for (const r of srcRows) bySource[String(r.src)] = Number(r.cnt ?? 0);
+
+    return {
+      engrams_total: Number(counts?.total ?? 0),
+      engrams_kept: Number(counts?.kept ?? 0),
+      engrams_saved: Number(counts?.saved ?? 0),
+      kept_leaks: Number(counts?.leaks ?? 0),
+      by_source: bySource,
+    };
   }
 
   getDigestStats(): DigestStats {

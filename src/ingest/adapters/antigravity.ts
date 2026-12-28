@@ -102,10 +102,19 @@ export class AntigravityAdapter implements SessionAdapter {
 
     const raw = readFileSync(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
-    const startLine = cursor && st.size >= cursor.size ? cursor.lastLineOrIndex : 0;
+    const startLine = cursor && cursor.size >= 0 && st.size >= cursor.size ? cursor.lastLineOrIndex : 0;
     const sessionId = extractUuidFromPath(filePath);
     let cwd: string | null = null;
     const turns: AdapterTurn[] = [];
+    let lastNonEmptyIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i]?.trim()) {
+        lastNonEmptyIdx = i;
+        break;
+      }
+    }
+    let nextLineIndex = lines.length;
+    let hadTruncatedTail = false;
 
     for (let i = startLine; i < lines.length; i++) {
       const line = lines[i]?.trim();
@@ -114,6 +123,12 @@ export class AntigravityAdapter implements SessionAdapter {
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        // Mid-write safety: do not advance cursor past a truncated trailing JSONL line.
+        if (i === lastNonEmptyIdx) {
+          nextLineIndex = i;
+          hadTruncatedTail = true;
+          break;
+        }
         continue;
       }
 
@@ -203,11 +218,11 @@ export class AntigravityAdapter implements SessionAdapter {
 
     const nextCursor: CursorEntry = {
       path: filePath,
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-      lastLineOrIndex: lines.length,
+      mtimeMs: hadTruncatedTail ? 0 : st.mtimeMs,
+      size: hadTruncatedTail ? Math.max(0, st.size - 1) : st.size,
+      lastLineOrIndex: nextLineIndex,
       sessionId,
-      contentHash: sha256Hex(`${st.size}:${lines.length}:${turns.length}`),
+      contentHash: sha256Hex(`${st.size}:${nextLineIndex}:${turns.length}`),
     };
 
     return {

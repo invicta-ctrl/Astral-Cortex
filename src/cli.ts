@@ -17,6 +17,7 @@ import {
   writeCursors,
   type WatchSourceFilter,
 } from "./ingest/adapters/index.js";
+import { runAudit } from "./ingest/audit.js";
 import { generateDigests } from "./ingest/digest.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
@@ -243,7 +244,8 @@ async function main(): Promise<void> {
         const chunk = adapter.parseIncremental(targetFile, store.cursors[targetFile]);
         if (chunk && chunk.turns.length > 0) {
           engine.ingestSession({
-            session_id: convId || chunk.session_id,
+            session_id: chunk.parent_session_id ? chunk.session_id : (convId || chunk.session_id),
+            parent_session_id: chunk.parent_session_id,
             source_app: chunk.source_app,
             source_platform: chunk.source_platform,
             project_slug: derivedProject ?? chunk.project_slug,
@@ -310,7 +312,20 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest`);
+    if (cmd === "audit") {
+      let stateDir: string | undefined;
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--state-dir" && args[i + 1]) stateDir = args[++i];
+      }
+      const report = runAudit(engine, { stateDir });
+      print(report);
+      if (!report.accuracy_ok || !report.chains_valid) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit`);
   } finally {
     engine.close();
   }

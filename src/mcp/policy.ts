@@ -151,6 +151,7 @@ export class McpPolicyService {
       source_app?: string;
       tag?: string;
       include_tools?: boolean;
+      include_subagents?: boolean;
       mode?: "compact" | "full";
       from?: string;
       to?: string;
