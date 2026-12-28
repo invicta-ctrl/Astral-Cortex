@@ -169,11 +169,13 @@ async function getFlag(db: D1Database, key: string): Promise<boolean> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const token = env.CORTEX_TOKEN ?? "";
+    const token = (env.CORTEX_TOKEN ?? "").trim();
     if (token.length < 32) return new Response("Cortex Worker misconfigured: CORTEX_TOKEN required", { status: 500 });
 
-    const github = env.CORTEX_GITHUB_CLIENT_ID && env.CORTEX_GITHUB_USER_ID
-      ? { clientId: env.CORTEX_GITHUB_CLIENT_ID, userId: Number(env.CORTEX_GITHUB_USER_ID) }
+    const ghClient = (env.CORTEX_GITHUB_CLIENT_ID ?? "").trim();
+    const ghUser = Number((env.CORTEX_GITHUB_USER_ID ?? "").trim());
+    const github = ghClient && Number.isFinite(ghUser) && ghUser > 0
+      ? { clientId: ghClient, userId: ghUser }
       : undefined;
     const publicHost = env.CORTEX_PUBLIC_HOST || new URL(request.url).host;
     const oauth = createWorkerOAuth({
