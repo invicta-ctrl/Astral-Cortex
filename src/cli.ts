@@ -1,12 +1,62 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { exportArchive, restoreArchive } from "./archive.js";
+import { resolveCortexConfig, settingsPath } from "./config.js";
 import { CortexEngine } from "./engine.js";
+import { catchUp, ledgerCounts, moveHome, rebuildCurrentIndex, useHome } from "./home.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
 import type { SessionTurnInput } from "./types.js";
 
+const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+
+function takeOption(args: string[], name: string): string | undefined {
+  const at = args.indexOf(name);
+  if (at === -1) return undefined;
+  const [, value] = args.splice(at, 2);
+  if (!value || value.startsWith("--")) throw new Error(`${name} needs a folder`);
+  return value;
+}
+
+/** Commands about where the records live. They run before the engine opens the current folder. */
+function runFolderCommand(cmd: string | undefined, args: string[]): boolean {
+  if (cmd === "home") {
+    const [action, dir, ...extra] = args;
+    if (!action) {
+      const cfg = resolveCortexConfig();
+      print({ home: cfg.homeDir, chosen_by: cfg.homeSource, setting_file: settingsPath(), index: cfg.dbPath });
+      return true;
+    }
+    if (!dir || extra.length > 0 || !["move", "use", "catch-up"].includes(action)) {
+      throw new Error('Usage: cortex home | cortex home move "<new folder>" | cortex home use "<folder>" | cortex home catch-up "<old folder>"');
+    }
+    print(action === "move" ? moveHome(dir) : action === "use" ? useHome(dir) : catchUp(dir));
+    return true;
+  }
+  if (cmd === "export") {
+    const vaultDir = takeOption(args, "--vault");
+    if (args.length !== 1) throw new Error('Usage: cortex export "<archive folder>" [--vault "<vault folder>"]');
+    print(exportArchive(args[0], { vaultDir }));
+    return true;
+  }
+  if (cmd === "restore") {
+    const vaultDir = takeOption(args, "--vault");
+    if (args.length < 1 || args.length > 2 || (args.length === 1 && !vaultDir)) {
+      throw new Error('Usage: cortex restore "<archive.zip>" "<empty folder>" | cortex restore "<archive.zip>" --vault "<empty vault folder>"');
+    }
+    print(restoreArchive(args[0], { homeDir: args[1], vaultDir }));
+    return true;
+  }
+  if (cmd === "rebuild-index") {
+    print(rebuildCurrentIndex());
+    return true;
+  }
+  return false;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...args] = process.argv.slice(2);
+  if (runFolderCommand(cmd, args)) return;
   const engine = new CortexEngine();
 
   if (!cmd || cmd === "mcp") {
@@ -24,12 +74,14 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({
         config: {
           homeDir: engine.config.homeDir,
+          homeChosenBy: engine.config.homeSource,
           dbPath: engine.config.dbPath,
           routerMode: engine.config.routerMode,
         },
         reading_off: engine.index.getReadingOff(),
         writing_off: engine.index.getWritingOff(),
         counts: engine.index.getCounts(),
+        ledger: ledgerCounts(engine.ledger),
       }, null, 2));
       return;
     }
@@ -92,7 +144,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, verify, search, ingest, ingest-hook`);
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, ingest, ingest-hook`);
   } finally {
     engine.close();
   }

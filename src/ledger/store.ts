@@ -53,19 +53,24 @@ export function countWords(text: string): number {
 export class PartitionedLedger {
   private readonly cipher: AtRestCipher;
 
-  constructor(private readonly ledgerDir: string, keyRef: string | null = null) {
-    mkdirSync(this.ledgerDir, { recursive: true });
+  /** With no folder it can only parse and check partition text, for example from an archive. */
+  constructor(private readonly ledgerDir: string | null, keyRef: string | null = null) {
+    if (this.ledgerDir) mkdirSync(this.ledgerDir, { recursive: true });
     this.cipher = createAtRestCipher(keyRef);
   }
 
   partitionPath(role: AuthorRole): string {
+    if (!this.ledgerDir) throw new Error("This ledger has no folder");
     return join(this.ledgerDir, PARTITION_FILES[role]);
   }
 
   readPartition(role: AuthorRole): Engram[] {
     const filePath = this.partitionPath(role);
     if (!existsSync(filePath)) return [];
-    const raw = readFileSync(filePath, "utf8");
+    return this.parsePartition(readFileSync(filePath, "utf8"));
+  }
+
+  parsePartition(raw: string): Engram[] {
     const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     return lines.map((line) => JSON.parse(this.cipher.unprotect(line)) as Engram);
   }
@@ -195,7 +200,10 @@ export class PartitionedLedger {
   }
 
   verifyPartition(role: AuthorRole): ChainVerificationResult {
-    const items = this.readPartition(role);
+    return this.verifyItems(role, this.readPartition(role));
+  }
+
+  verifyItems(role: AuthorRole, items: Engram[]): ChainVerificationResult {
     const errors: string[] = [];
     let prevHash = GENESIS_PREV_HASH;
     let redactedCount = 0;
