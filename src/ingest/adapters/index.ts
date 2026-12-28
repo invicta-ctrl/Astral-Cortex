@@ -4,6 +4,7 @@ import type { CortexEngine } from "../../engine.js";
 import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { GeminiCliAdapter } from "./gemini-cli.js";
+import { resolveAstralSibling } from "./shared.js";
 import type { CursorEntry, SessionAdapter } from "./types.js";
 
 export { AntigravityAdapter } from "./antigravity.js";
@@ -29,6 +30,7 @@ export interface WatchOptions {
 export interface WatchReport {
   source: WatchSourceFilter;
   dry_run: boolean;
+  lock_busy?: boolean;
   files_scanned: number;
   files_unchanged: number;
   files_parsed: number;
@@ -42,7 +44,7 @@ const MAX_LOG_BYTES = 512 * 1024;
 const LOCK_STALE_MS = 10 * 60 * 1000;
 
 export function defaultAiSessionsDir(): string {
-  return resolve(process.env.ASTRAL_AI_SESSIONS_DIR ?? "D:\\Documents\\Projects\\Astral\\ai-sessions");
+  return resolve(process.env.ASTRAL_AI_SESSIONS_DIR ?? resolveAstralSibling("ai-sessions"));
 }
 
 export function defaultStateDir(): string {
@@ -96,12 +98,34 @@ export function appendWatchLog(stateDir: string, message: string): void {
   }
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
 function acquireLock(lockPath: string): boolean {
   mkdirSync(dirname(lockPath), { recursive: true });
   if (existsSync(lockPath)) {
     try {
       const st = statSync(lockPath);
-      if (Date.now() - st.mtimeMs < LOCK_STALE_MS) {
+      const isTooOld = Date.now() - st.mtimeMs >= LOCK_STALE_MS;
+      let alive = false;
+      if (!isTooOld) {
+        try {
+          const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+          if (typeof parsed.pid === "number") {
+            alive = isPidAlive(parsed.pid);
+          }
+        } catch {
+          alive = false;
+        }
+      }
+      if (alive && !isTooOld) {
         return false;
       }
       rmSync(lockPath, { force: true });
@@ -145,7 +169,9 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
   };
 
   if (!dryRun && !acquireLock(lockPath)) {
+    report.lock_busy = true;
     report.errors.push("Another ingest-watch instance is already running.");
+    appendWatchLog(stateDir, `BUSY source=${source} lock=${lockPath}`);
     return report;
   }
 
@@ -180,6 +206,10 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
             report.turns_ingested += chunk.turns.length;
           }
           store.cursors[filePath] = chunk.nextCursor;
+          // Checkpoint incrementally after every parsed file so interrupted backfills keep progress.
+          if (!dryRun) {
+            writeCursors(cursorPath, store);
+          }
         } catch (err) {
           const msg = `${adapter.id} ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
           report.errors.push(msg);

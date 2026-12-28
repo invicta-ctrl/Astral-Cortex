@@ -1,10 +1,33 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const BASE64_DATA_URI_RE = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/gi;
 const LONG_BASE64_RE = /\b[A-Za-z0-9+/]{256,}={0,2}\b/g;
 const NOISE_ONLY_RE = /^(?:ok|okay|ack|ping|pong|heartbeat|keepalive|done|\.{1,3}|\s*)$/i;
+
+/** Resolves a sibling path next to the astral-cortex repository root dynamically (works from src/ and dist/src/). */
+export function resolveAstralSibling(relativePath: string): string {
+  let cur = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i++) {
+    const pkgPath = join(cur, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string };
+        if (pkg.name === "astral-cortex") {
+          return resolve(dirname(cur), relativePath);
+        }
+      } catch {
+        // continue walking up
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return resolve(process.cwd(), "..", relativePath);
+}
 
 interface RouterProjectEntry {
   slug?: string;
@@ -23,8 +46,7 @@ function loadRouterProjects(projectsJsonPath?: string): Array<{ slug: string; no
   const candidates = [
     projectsJsonPath,
     process.env.ASTRAL_PROJECTS_JSON,
-    join(resolve(process.cwd(), "..", "router"), "data", "projects.json"),
-    "D:/Documents/Projects/Astral/router/data/projects.json",
+    resolveAstralSibling(join("router", "data", "projects.json")),
   ].filter((p): p is string => Boolean(p));
 
   const target = candidates.find((p) => existsSync(p)) ?? null;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -341,7 +341,81 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       });
       assert.equal(good.status, 0, good.stderr);
       assert.equal(good.stdout.trim(), "");
+
+      // --file + --delete-file ingests and deletes temp payload file afterward
+      const tmpHookPayload = join(dir, "hook-temp-payload.json");
+      writeFileSync(
+        tmpHookPayload,
+        JSON.stringify({
+          hook_event_name: "SessionEnd",
+          session_id: "hook-sess-1",
+          transcript_path: transcript,
+          cwd: "D:\\Documents\\Projects\\hook-proj",
+        }),
+        "utf8",
+      );
+      const viaFile = spawnSync(
+        process.execPath,
+        [cliPath, "ingest-hook", "--source", "claude", "--file", tmpHookPayload, "--delete-file", "--state-dir", stateDir],
+        { encoding: "utf8", env },
+      );
+      assert.equal(viaFile.status, 0, viaFile.stderr);
+      assert.equal(existsSync(tmpHookPayload), false, "--delete-file must delete the temp payload file");
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers dead-PID stale lock immediately and checkpoints cursors incrementally per file", () => {
+    const { dir, stateDir, engine } = makeTempEngine();
+    try {
+      mkdirSync(stateDir, { recursive: true });
+      const lockPath = join(stateDir, "ingest-watch.lock");
+      // Fresh timestamp but dead PID -> must be treated as stale and recovered immediately
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999, started_at: new Date().toISOString() }), "utf8");
+
+      const claudeDir = join(dir, "claude-inc", "p1");
+      mkdirSync(claudeDir, { recursive: true });
+      const f1 = join(claudeDir, "s1.jsonl");
+      writeFileSync(
+        f1,
+        JSON.stringify({
+          type: "user",
+          sessionId: "s1",
+          cwd: "D:\\Documents\\Projects\\inc-proj",
+          timestamp: "2026-12-28T06:00:00Z",
+          message: { role: "user", content: "First file checkpointed before error." },
+        }) + "\n",
+        "utf8",
+      );
+
+      let cursorExistsMidRun = false;
+      const throwingAdapter = {
+        id: "gemini-cli" as const,
+        sourcePlatform: "gemini" as const,
+        sourceApp: "gemini-cli",
+        discoverFiles: () => [join(dir, "fake-throws.json")],
+        parseIncremental: () => {
+          // By the time the 2nd adapter runs, the 1st file's cursor MUST already be checkpointed on disk
+          cursorExistsMidRun = existsSync(join(stateDir, "ingest-cursors.json"));
+          throw new Error("Simulated mid-sweep parse failure");
+        },
+      };
+
+      const rep = runIngestWatch(engine, {
+        source: "all",
+        stateDir,
+        adapters: [new ClaudeCodeAdapter(join(dir, "claude-inc")), throwingAdapter],
+      });
+
+      assert.equal(rep.lock_busy, undefined);
+      assert.equal(rep.files_parsed, 1);
+      assert.equal(rep.turns_ingested, 1);
+      assert.equal(rep.errors.length, 1);
+      assert.equal(cursorExistsMidRun, true, "ingest-cursors.json must be checkpointed after each parsed file");
+      assert.equal(existsSync(lockPath), false, "lock file must be cleaned up after run");
+    } finally {
+      engine.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

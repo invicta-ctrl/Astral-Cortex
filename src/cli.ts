@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { exportArchive, restoreArchive } from "./archive.js";
@@ -137,17 +137,19 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "ingest-hook") {
-      // Usage: cortex ingest-hook --source <claude|gemini|antigravity|router> [--session <id>] [--project <slug>] [--file <path>] [--state-dir <dir>]
+      // Usage: cortex ingest-hook --source <claude|gemini|antigravity|router> [--session <id>] [--project <slug>] [--file <path>] [--delete-file] [--state-dir <dir>]
       let source = "router";
       let sessionId = `sess_${Date.now()}`;
       let projectSlug: string | null = null;
       let filePath: string | null = null;
+      let deleteFile = false;
       let stateDir = defaultStateDir();
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--source" && args[i + 1]) source = args[++i];
         else if (args[i] === "--session" && args[i + 1]) sessionId = args[++i];
         else if (args[i] === "--project" && args[i + 1]) projectSlug = args[++i];
         else if (args[i] === "--file" && args[i + 1]) filePath = args[++i];
+        else if (args[i] === "--delete-file") deleteFile = true;
         else if (args[i] === "--state-dir" && args[i + 1]) stateDir = args[++i];
       }
 
@@ -157,6 +159,10 @@ async function main(): Promise<void> {
       } catch (err) {
         console.error(`cortex ingest-hook: unable to read input (${err instanceof Error ? err.message : String(err)})`);
         return;
+      } finally {
+        if (deleteFile && filePath) {
+          try { rmSync(filePath, { force: true }); } catch { /* ignore */ }
+        }
       }
 
       const trimmed = raw.replace(/^\uFEFF/, "").trim();
@@ -267,6 +273,7 @@ async function main(): Promise<void> {
     if (cmd === "ingest-watch") {
       let source: WatchSourceFilter = "all";
       let dryRun = false;
+      let allowBusy = false;
       let stateDir: string | undefined;
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--source" && args[i + 1]) {
@@ -277,6 +284,8 @@ async function main(): Promise<void> {
           source = val;
         } else if (args[i] === "--dry-run") {
           dryRun = true;
+        } else if (args[i] === "--allow-busy") {
+          allowBusy = true;
         } else if (args[i] === "--once") {
           // Single-pass incremental sweep (default behavior)
         } else if (args[i] === "--state-dir" && args[i + 1]) {
@@ -285,6 +294,9 @@ async function main(): Promise<void> {
       }
       const report = runIngestWatch(engine, { source, dryRun, stateDir });
       print(report);
+      if ((report.lock_busy && !allowBusy) || (!report.lock_busy && report.errors.length > 0)) {
+        process.exitCode = 1;
+      }
       return;
     }
 
