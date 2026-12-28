@@ -76,8 +76,11 @@ export function runAudit(engine: CortexEngine, options: AuditOptions = {}): Audi
   const logPath = join(stateDir, "ingest-watch.log");
   const issues: string[] = [];
 
-  // 1. Hash-chain verification + ledger-vs-SQLite parity
-  const chains = engine.verifyChains();
+  // 1. Hash-chain verification + ledger-vs-SQLite parity (snapshot under write lock to prevent torn reads)
+  const { chains, idx } = engine.ledger.withWriteLock(() => ({
+    chains: engine.verifyChains(),
+    idx: engine.index.getAuditIndexSummary(),
+  }));
   const chainsValid = chains.every((c) => c.valid);
   if (!chainsValid) {
     const bad = chains.filter((c) => !c.valid).map((c) => `${c.author_role}(${c.errors.length})`);
@@ -85,7 +88,6 @@ export function runAudit(engine: CortexEngine, options: AuditOptions = {}): Audi
   }
 
   const ledgerTotal = chains.reduce((acc, c) => acc + c.count, 0);
-  const idx = engine.index.getAuditIndexSummary();
   if (ledgerTotal !== idx.engrams_total) {
     issues.push(`Ledger/SQLite parity mismatch: ledger=${ledgerTotal}, sqlite=${idx.engrams_total}`);
   }
