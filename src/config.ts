@@ -17,6 +17,23 @@ export function defaultHomeDir(): string {
   return join(astralLocalDir(), "Cortex");
 }
 
+/** Machine-local runtime SQLite path, strictly outside any synced Markdown vault. */
+export function defaultRuntimeDbPath(): string {
+  return join(astralLocalDir(), "Runtime", "cortex.sqlite");
+}
+
+/** Guard ensuring the live SQLite index is never placed inside a synced Markdown vault. */
+export function assertDbOutsideVault(dbPath: string, vaultDir: string | null): void {
+  if (!vaultDir) return;
+  const norm = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const v = norm(vaultDir);
+  const d = norm(dbPath);
+  const sep = process.platform === "win32" ? "\\" : "/";
+  if (d === v || d.startsWith(v + sep)) {
+    throw new Error(`cortex.sqlite (${dbPath}) must stay strictly outside the synced vault (${vaultDir}).`);
+  }
+}
+
 /** Machine-local pointer to the records folder. It lives outside that folder, so it survives a move. */
 export function settingsPath(): string {
   return join(astralLocalDir(), "cortex-settings.json");
@@ -79,6 +96,8 @@ export function resolveCortexConfig(overrides?: Partial<CortexConfig>): CortexCo
   const vaultDir = overrides?.vaultDir !== undefined
     ? (overrides.vaultDir ? resolve(overrides.vaultDir) : null)
     : (process.env.ASTRAL_CORTEX_VAULT ? resolve(process.env.ASTRAL_CORTEX_VAULT) : null);
+
+  assertDbOutsideVault(dbPath, vaultDir);
 
   return {
     homeDir,

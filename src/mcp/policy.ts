@@ -16,6 +16,12 @@ import type { CortexIndex } from "../index/sqlite.js";
 import type { CortexEngine } from "../engine.js";
 import { makeProposalId } from "../ledger/ulid.js";
 import { renderFolioMarkdown, verifyFolioCitations } from "../folio/folio.js";
+import {
+  applySyncBatch,
+  buildSyncBrief,
+  SynapseEventBus,
+  type ApplySyncInput,
+} from "../workers/tier5-sync.js";
 
 const TIER_RANK: Record<PermissionTier, number> = {
   read: 1,
@@ -43,6 +49,7 @@ export class McpPolicyService {
   private readonly ipcLog: IpcEnvelope[] = [];
   /** The last records each client opened, in memory only. */
   private readonly opened = new Map<string, Array<{ id: string; at: number }>>();
+  readonly synapseBus = new SynapseEventBus();
 
   constructor(
     private readonly config: CortexConfig,
@@ -125,6 +132,9 @@ export class McpPolicyService {
       reason: "OK",
       returned_ids: returnedIds,
     });
+    if (returnedIds.length > 0) {
+      this.synapseBus.emit(target, ctx.client_id, returnedIds);
+    }
   }
 
   /**
@@ -324,6 +334,33 @@ export class McpPolicyService {
     const proposals = this.index.listProposals(status);
     this.recordAllow(ctx, "cortex_list_proposals", proposals.map((p) => p.proposal_id));
     return { ok: true, data: { proposals } };
+  }
+
+  // --- Tier 5 Composite Sync Tools (cortex_sync_brief, cortex_apply_sync) ---
+  syncBrief(ctx: ClientContext, options?: { limit?: number }): PolicyResponse {
+    const denied = this.guard(ctx, "read", "cortex_sync_brief", "read");
+    if (denied) return denied;
+    if (!this.engine) {
+      return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
+    }
+    const brief = buildSyncBrief(this.engine, options);
+    const touchedIds = [
+      ...brief.orphans.map((o) => o.engram_id),
+      ...brief.recent_self.map((r) => r.engram_id),
+    ];
+    this.recordAllow(ctx, "cortex_sync_brief", touchedIds);
+    return { ok: true, data: brief };
+  }
+
+  applySync(ctx: ClientContext, input: ApplySyncInput): PolicyResponse {
+    const denied = this.guard(ctx, "write", "cortex_apply_sync", "write");
+    if (denied) return denied;
+    if (!this.engine) {
+      return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
+    }
+    const res = applySyncBatch(this.engine, ctx.client_id, input);
+    this.recordAllow(ctx, "cortex_apply_sync", res.touched_node_ids);
+    return { ok: true, data: res };
   }
 
   // --- Read-Only cortex:// MCP Resources (mcpfs compatible, <2s SLA) ---

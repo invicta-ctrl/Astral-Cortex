@@ -135,6 +135,22 @@ export class CortexIndex {
         tokenize = 'porter unicode61'
       );
 
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_human USING fts5(
+        engram_id UNINDEXED,
+        title,
+        content,
+        tags,
+        tokenize = 'porter unicode61'
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_ai USING fts5(
+        engram_id UNINDEXED,
+        title,
+        content,
+        tags,
+        tokenize = 'porter unicode61'
+      );
+
       CREATE TABLE IF NOT EXISTS synapses (
         source_id TEXT NOT NULL,
         target_id TEXT NOT NULL,
@@ -235,7 +251,7 @@ export class CortexIndex {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       const next = state ?? this.exportState();
-      this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM synapses;");
+      this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM fts_human; DELETE FROM fts_ai; DELETE FROM synapses;");
       for (const e of engrams) this.indexEngram(e);
       this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0);");
       if (state) this.db.exec("DELETE FROM folios;");
@@ -305,11 +321,25 @@ export class CortexIndex {
 
     // Keep FTS5 strictly free of redacted or private payloads. Finding a row there by its ID reads the whole table, so a new
     // record, which has none, skips it.
-    if (known) this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engram.engram_id);
+    if (known) {
+      this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engram.engram_id);
+      this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engram.engram_id);
+      this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engram.engram_id);
+    }
     if (!engram.redacted && !engram.private && engram.content !== null) {
+      const tagStr = engram.tags.join(" ");
       this.db
         .prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-        .run(engram.engram_id, engram.title, engram.content, engram.tags.join(" "));
+        .run(engram.engram_id, engram.title, engram.content, tagStr);
+      if (engram.author_role === "self") {
+        this.db
+          .prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
+          .run(engram.engram_id, engram.title, engram.content, tagStr);
+      } else if (engram.author_role === "ai") {
+        this.db
+          .prepare("INSERT INTO fts_ai (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
+          .run(engram.engram_id, engram.title, engram.content, tagStr);
+      }
     }
 
     const insSynapse = this.db.prepare(`
@@ -341,8 +371,126 @@ export class CortexIndex {
   markRedacted(engramId: string): void {
     this.db.prepare("UPDATE engrams SET content = NULL, redacted = 1 WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM bonds WHERE a = ?1 OR b = ?1").run(engramId);
+  }
+
+  /** Dual-layer FTS5 search directly targeting `fts_human` or `fts_ai`. */
+  searchLayer(layer: "human" | "ai", query: string, limit = 20): Array<{ engram_id: string; title: string; snippet: string; score: number }> {
+    const safeQuery = query
+      .replace(/["*^():]/g, " ")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((t) => `"${t}"`)
+      .join(" OR ");
+    if (!safeQuery) return [];
+    const table = layer === "human" ? "fts_human" : "fts_ai";
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id, title, substr(content, 1, 160) AS snippet, (-bm25(${table}, 0.0, 5.0, 1.0, 2.0)) AS score
+        FROM ${table}
+        WHERE ${table} MATCH ?
+        ORDER BY score DESC
+        LIMIT ?
+      `)
+      .all(safeQuery, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      title: String(r.title),
+      snippet: String(r.snippet ?? ""),
+      score: Number(r.score ?? 0),
+    }));
+  }
+
+  /** Additively updates index tags for an Engram without mutating ledger content. */
+  mergeEngramTags(engramId: string, newTags: string[]): string[] {
+    const row = this.db
+      .prepare("SELECT tags_json, title, content, author_role, private, redacted FROM engrams WHERE engram_id = ?")
+      .get(engramId) as Record<string, unknown> | undefined;
+    if (!row) return [];
+    const existing: string[] = JSON.parse(String(row.tags_json ?? "[]"));
+    const merged = [...new Set([...existing, ...newTags.map((t) => t.trim().toLowerCase()).filter(Boolean)])];
+    this.db.prepare("UPDATE engrams SET tags_json = ? WHERE engram_id = ?").run(JSON.stringify(merged), engramId);
+    if (!row.private && !row.redacted && row.content !== null) {
+      const tagStr = merged.join(" ");
+      this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engramId);
+      this.db.prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+        engramId,
+        String(row.title),
+        String(row.content),
+        tagStr,
+      );
+      if (row.author_role === "self") {
+        this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engramId);
+        this.db.prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+          engramId,
+          String(row.title),
+          String(row.content),
+          tagStr,
+        );
+      } else if (row.author_role === "ai") {
+        this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engramId);
+        this.db.prepare("INSERT INTO fts_ai (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+          engramId,
+          String(row.title),
+          String(row.content),
+          tagStr,
+        );
+      }
+    }
+    return merged;
+  }
+
+  upsertSynapse(sourceId: string, targetId: string, relation: SynapseRelation, weight: number): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO synapses (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)")
+      .run(sourceId, targetId, relation, weight);
+  }
+
+  /** Returns non-private, non-redacted Engrams with zero synapses (orphans). */
+  listOrphanEngrams(limit = 50): Array<{ engram_id: string; title: string; author_role: AuthorRole; created_at: string; project_slug: string | null }> {
+    const rows = this.db
+      .prepare(`
+        SELECT e.engram_id, e.title, e.author_role, e.created_at, e.project_slug
+        FROM engrams e
+        WHERE e.private = 0 AND e.redacted = 0 AND e.shelf = 'kept'
+          AND NOT EXISTS (
+            SELECT 1 FROM synapses s WHERE s.source_id = e.engram_id OR s.target_id = e.engram_id
+          )
+        ORDER BY e.created_at DESC
+        LIMIT ?
+      `)
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      title: String(r.title),
+      author_role: String(r.author_role) as AuthorRole,
+      created_at: String(r.created_at),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+    }));
+  }
+
+  /** Returns recent non-private, non-redacted `self` Engrams. */
+  listRecentSelfEngrams(limit = 20): Array<{ engram_id: string; title: string; created_at: string; project_slug: string | null; tags: string[] }> {
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id, title, created_at, project_slug, tags_json
+        FROM engrams
+        WHERE author_role = 'self' AND private = 0 AND redacted = 0
+        ORDER BY created_at DESC
+        LIMIT ?
+      `)
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      title: String(r.title),
+      created_at: String(r.created_at),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+    }));
   }
 
   /** Two records were opened in one sitting. */

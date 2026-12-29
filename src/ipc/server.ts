@@ -168,21 +168,28 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest): Jso
 
 export async function runStdioIpcServer(engine: CortexEngine): Promise<void> {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const unsubscribe = engine.policy.synapseBus.subscribe((ev) => {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "synapse_fired", params: ev }) + "\n");
+  });
   console.error("astral-cortex: owner Desktop IPC listening on stdio (newline-delimited JSON-RPC 2.0, zero TCP ports)");
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let resp: JsonRpcResponse;
-    try {
-      const req = JSON.parse(trimmed) as JsonRpcRequest;
-      resp = handleIpcRequest(engine, req);
-    } catch (err) {
-      resp = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: `Parse error: ${err instanceof Error ? err.message : String(err)}` },
-      };
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let resp: JsonRpcResponse;
+      try {
+        const req = JSON.parse(trimmed) as JsonRpcRequest;
+        resp = handleIpcRequest(engine, req);
+      } catch (err) {
+        resp = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: `Parse error: ${err instanceof Error ? err.message : String(err)}` },
+        };
+      }
+      process.stdout.write(JSON.stringify(resp) + "\n");
     }
-    process.stdout.write(JSON.stringify(resp) + "\n");
+  } finally {
+    unsubscribe();
   }
 }

@@ -22,6 +22,7 @@ import { syncCortexCloud } from "./sync/cloud.js";
 import { generateDigests } from "./ingest/digest.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
+import { createSqliteSnapshot, rebuildCortexDatabase } from "./snapshot.js";
 import type { SessionTurnInput } from "./types.js";
 
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
@@ -65,6 +66,21 @@ function runFolderCommand(cmd: string | undefined, args: string[]): boolean {
   }
   if (cmd === "rebuild-index") {
     print(rebuildCurrentIndex());
+    return true;
+  }
+  if (cmd === "snapshot") {
+    const outDir = takeOption(args, "--out");
+    const cfg = resolveCortexConfig();
+    print(createSqliteSnapshot(cfg, { outDir }));
+    return true;
+  }
+  if (cmd === "rebuild") {
+    const vaultDir = takeOption(args, "--vault");
+    const homeDir = takeOption(args, "--home");
+    print(rebuildCortexDatabase({
+      ...(vaultDir ? { vaultDir } : {}),
+      ...(homeDir ? { homeDir } : {}),
+    }));
     return true;
   }
   return false;
@@ -333,7 +349,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud`);
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud`);
   } finally {
     engine.close();
   }

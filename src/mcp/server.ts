@@ -171,6 +171,56 @@ export function createCortexMcpServer(
     async ({ status }) => toToolResult(policy.listProposals(defaultClient, status)),
   );
 
+  server.tool(
+    "cortex_sync_brief",
+    "Return compact delta manifest (pending_llm, orphans, stale_folios, recent_self) so an agent can sync the brain in one call.",
+    { limit: z.number().int().min(1).max(100).optional() },
+    async ({ limit }) => toToolResult(policy.syncBrief(defaultClient, { limit })),
+  );
+
+  server.tool(
+    "cortex_apply_sync",
+    "Commit tags, bounded Hebbian links, and AI-brain lessons strictly to the AI layer, and stage Human Folio updates as citation-verified HITL Proposals.",
+    {
+      tags: z.array(z.object({
+        engram_id: z.string().min(1),
+        tags: z.array(z.string().min(1)),
+      })).optional(),
+      links: z.array(z.object({
+        source_id: z.string().min(1),
+        target_id: z.string().min(1),
+        relation: z.enum(["authored", "provenance", "inferred"]),
+        weight: z.number().min(0).max(1).optional(),
+      })).optional(),
+      ai_lessons: z.array(z.object({
+        category: z.enum(["playbooks", "research", "postmortems", "sessions"]),
+        slug: z.string().min(1),
+        title: z.string().min(1),
+        content: z.string().min(1),
+        project_slug: z.string().nullable().optional(),
+      })).optional(),
+      folio_proposals: z.array(z.object({
+        folio_id: z.string().min(1),
+        title: z.string().optional(),
+        project_slug: z.string().nullable().optional(),
+        sections: z.array(
+          z.object({
+            id: z.string().min(1),
+            heading: z.string().min(1),
+            author_scope: z.enum(["self", "ai", "mixed"]),
+            lines: z.array(
+              z.object({
+                text: z.string().min(1),
+                citations: z.array(z.string().min(1)).min(1),
+              }),
+            ),
+          }),
+        ),
+      })).optional(),
+    },
+    async (args) => toToolResult(policy.applySync(defaultClient, args)),
+  );
+
   // Read-only cortex:// MCP Resources (mcpfs compatible)
   const staticResources = [
     { name: "status", uri: "cortex://status", mimeType: "application/json" },
