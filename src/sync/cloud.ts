@@ -28,9 +28,33 @@ export interface CloudSyncOptions {
 export interface CloudSyncReport {
   ok: boolean;
   dry_run: boolean;
+  /** Set when the Worker reached its write limit for the day: the next sync after 00:00 UTC sends the rest. */
+  paused?: string;
   pulled_from_cloud: number;
   pushed: { engrams: number; folios: number; digests: number };
   pending_push: { engrams: number; folios: number; digests: number };
+}
+
+const RELATED = 3;
+
+/** The Worker wrote all it may today. */
+class DailyLimit extends Error {}
+
+/**
+ * Which of the synced records belong together, and what the kept ones are about, worked out here so that the Worker only
+ * has to read one row each. Only records that are up there are named; a private one is in neither.
+ */
+function learnedFrom(engine: CortexEngine, synced: string[]) {
+  const there = new Set(synced);
+  const related: Record<string, string[]> = {};
+  for (const id of synced) {
+    const found = engine.index.getNeighbors(id).map((edge) => (edge.source_id === id ? edge.target_id : edge.source_id)).filter((other) => there.has(other));
+    if (found.length) related[id] = [...new Set(found)].slice(0, RELATED);
+  }
+  const topics = engine.index.topics()
+    .map(({ words, engrams }) => ({ words, engrams: engrams.filter((e) => there.has(e.engram_id)) }))
+    .filter(({ engrams }) => engrams.length > 1);
+  return { related: JSON.stringify(related), topics: JSON.stringify(topics) };
 }
 
 /**
@@ -211,6 +235,7 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
   const foliosToPush = localFolios.filter((f) => remote.folios[f.project_slug] !== f.sha256);
   const digestsToPush = localDigests.filter((d) => remote.digests[d.name] !== d.sha256);
 
+  let paused: string | undefined;
   let pushedEngrams = 0, pushedFolios = 0, pushedDigests = 0;
   if (!dryRun) {
     const pushChunk = async (payload: object) => {
@@ -220,21 +245,29 @@ export async function syncCortexCloud(engine: CortexEngine, opts: CloudSyncOptio
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(30_000),
       });
+      if (r.status === 429) throw new DailyLimit();
       if (!r.ok) throw new Error(`sync push failed HTTP ${r.status}: ${await r.text()}`);
     };
-    for (let i = 0; i < engramsToPush.length; i += 25) {
-      const batch = engramsToPush.slice(i, i + 25);
-      await pushChunk({ engrams: batch });
-      pushedEngrams += batch.length;
+    try {
+      for (let i = 0; i < engramsToPush.length; i += 25) {
+        const batch = engramsToPush.slice(i, i + 25);
+        await pushChunk({ engrams: batch });
+        pushedEngrams += batch.length;
+      }
+      const learned = learnedFrom(engine, localEngrams.filter((e) => !e.redacted).map((e) => e.engram_id));
+      await pushChunk({ folios: foliosToPush, digests: digestsToPush, settings: { ...settings, ...learned }, sync_hash: syncHash, stats });
+      pushedFolios = foliosToPush.length;
+      pushedDigests = digestsToPush.length;
+    } catch (err) {
+      if (!(err instanceof DailyLimit)) throw err;
+      paused = "The Worker's daily write limit is reached. The rest goes after 00:00 UTC.";
     }
-    await pushChunk({ folios: foliosToPush, digests: digestsToPush, settings, sync_hash: syncHash, stats });
-    pushedFolios = foliosToPush.length;
-    pushedDigests = digestsToPush.length;
   }
 
   return {
     ok: true,
     dry_run: dryRun,
+    ...(paused ? { paused } : {}),
     pulled_from_cloud: pulled,
     pending_push: { engrams: engramsToPush.length, folios: foliosToPush.length, digests: digestsToPush.length },
     pushed: { engrams: pushedEngrams, folios: pushedFolios, digests: pushedDigests },

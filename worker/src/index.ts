@@ -5,6 +5,7 @@ import { createWorkerOAuth, timingSafeSame } from "./oauth";
 export interface D1Result<T = Record<string, unknown>> {
   results: T[];
   success: boolean;
+  meta?: { rows_read?: number; rows_written?: number };
 }
 export interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -68,7 +69,7 @@ const TOOLS = [
   },
   {
     name: "cortex_get_engram",
-    description: "Fetch a full Engram by engram_id from the synced cloud mirror.",
+    description: "Fetch a full Engram by engram_id from the synced cloud mirror, with the records about the same thing or often used with it.",
     inputSchema: {
       type: "object",
       properties: { engram_id: { type: "string" } },
@@ -88,7 +89,7 @@ const TOOLS = [
   },
   {
     name: "cortex_spine_snapshot",
-    description: "Return kept Engrams and Living Folios for overview or Memoria 3D Neural Spine.",
+    description: "Return kept Engrams, Living Folios and the topics found in the kept Engrams, for overview or Memoria 3D Neural Spine.",
     inputSchema: {
       type: "object",
       properties: {
@@ -167,6 +168,60 @@ async function getFlag(db: D1Database, key: string): Promise<boolean> {
   return row?.value === "true";
 }
 
+// ---- the day's write limit ----
+// D1's free plan allows 100,000 written rows a day for the whole account, and past that every database on it stops until
+// 00:00 UTC. This Worker stops well before, and what is left waits for the next day.
+const MAX_DAILY_WRITES = 15_000;
+/** A note someone asks to save may still go in after the PC's sync has used its share. */
+const MAX_DAILY_WRITES_WITH_NOTES = 20_000;
+const MAX_ROWS_PER_PUSH = 50;
+const today = () => new Date().toISOString().slice(0, 10);
+
+function parsed<T>(value: string | undefined, fallback: T): T {
+  if (!value) return fallback;
+  try { return JSON.parse(value) as T; } catch { return fallback; }
+}
+
+async function writtenToday(db: D1Database): Promise<number> {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = 'writes'").first<{ value: string }>();
+  const used = parsed(row?.value, { day: "", rows: 0 });
+  return used.day === today() ? used.rows : 0;
+}
+
+/** Runs the statements and adds the rows D1 says they wrote to the day's count. */
+async function write(db: D1Database, stmts: D1PreparedStatement[]): Promise<void> {
+  if (!stmts.length) return;
+  const results = await db.batch(stmts);
+  const rows = results.reduce((sum, r) => sum + (r.meta?.rows_written ?? 1), 1); // and one for the count itself
+  await db.prepare(
+    "INSERT INTO settings (key, value) VALUES ('writes', json_object('day', ?1, 'rows', ?2)) ON CONFLICT(key) DO UPDATE SET value = " +
+      "json_object('day', ?1, 'rows', ?2 + CASE WHEN json_extract(value, '$.day') = ?1 THEN json_extract(value, '$.rows') ELSE 0 END)",
+  ).bind(today(), rows).run()
+    .catch(() => undefined); // what was asked for is already saved, and must not be reported as lost
+}
+
+/** A setting that already has this value costs no write. */
+const setSetting = (db: D1Database, key: string, value: string) =>
+  db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value IS NOT excluded.value")
+    .bind(key, value);
+
+/** What the PC worked out by counting: which records belong together. One row, kept in memory between requests. */
+let relatedCache: { at: number; ids: Record<string, string[]> } | null = null;
+
+async function getRelated(db: D1Database, engramId: string) {
+  const now = Date.now();
+  if (!relatedCache || now - relatedCache.at >= CORTEX_CACHE_TTL_MS) {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'related'").first<{ value: string }>();
+    relatedCache = { at: now, ids: parsed(row?.value, {}) };
+  }
+  const ids = relatedCache.ids[engramId] ?? [];
+  if (!ids.length) return [];
+  // Read by their keys, so a record that was redacted since is left out.
+  const rows = await db.prepare(`SELECT engram_id, title, created_at FROM engrams WHERE engram_id IN (${ids.map(() => "?").join(", ")}) AND redacted = 0`)
+    .bind(...ids).all<{ engram_id: string; title: string; created_at: string }>();
+  return rows.results.sort((a, b) => ids.indexOf(a.engram_id) - ids.indexOf(b.engram_id));
+}
+
 type CortexHealthStats = { engrams_kept: number; engrams_saved: number; folios: number; digests: number };
 let cortexStatsCache: { at: number; stats: CortexHealthStats } | null = null;
 const CORTEX_CACHE_TTL_MS = 5 * 60_000;
@@ -236,7 +291,9 @@ export default {
         const { ids } = (await request.json()) as { ids?: number[] };
         const clean = (ids ?? []).filter((n) => Number.isInteger(n) && n > 0);
         if (clean.length) {
-          await env.DB.batch(clean.map((id) => env.DB.prepare("UPDATE sync_outbox SET pulled = 1 WHERE id = ?").bind(id)));
+          await write(env.DB, [
+            env.DB.prepare("UPDATE sync_outbox SET pulled = 1 WHERE pulled = 0 AND id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(clean)),
+          ]);
         }
         return Response.json({ ok: true, acked: clean.length });
       }
@@ -268,6 +325,12 @@ export default {
           sync_hash?: string;
           stats?: CortexHealthStats;
         };
+        if ((body.engrams?.length ?? 0) > MAX_ROWS_PER_PUSH) {
+          return Response.json({ error: "TOO_MANY", message: `Send at most ${MAX_ROWS_PER_PUSH} at a time.` }, { status: 413 });
+        }
+        if ((await writtenToday(env.DB)) >= MAX_DAILY_WRITES) {
+          return Response.json({ error: "DAILY_WRITE_LIMIT", message: "Today's write limit is reached. The rest can go after 00:00 UTC." }, { status: 429 });
+        }
         const nowIso = new Date().toISOString();
         const stmts: D1PreparedStatement[] = [];
         for (const e of body.engrams ?? []) {
@@ -309,24 +372,15 @@ export default {
           );
         }
         for (const [k, v] of Object.entries(body.settings ?? {})) {
-          stmts.push(
-            env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(k, String(v)),
-          );
+          if (k !== "writes") stmts.push(setSetting(env.DB, k, scrub(String(v))));
         }
-        if (typeof body.sync_hash === "string") {
-          stmts.push(
-            env.DB.prepare("INSERT INTO settings (key, value) VALUES ('sync_hash', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-              .bind(body.sync_hash),
-          );
-        }
+        if (typeof body.sync_hash === "string") stmts.push(setSetting(env.DB, "sync_hash", body.sync_hash));
         if (body.stats) {
-          stmts.push(
-            env.DB.prepare("INSERT INTO settings (key, value) VALUES ('health_stats', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-              .bind(JSON.stringify(body.stats)),
-          );
+          stmts.push(setSetting(env.DB, "health_stats", JSON.stringify(body.stats)));
           cortexStatsCache = { at: Date.now(), stats: body.stats };
         }
-        if (stmts.length) await env.DB.batch(stmts);
+        await write(env.DB, stmts);
+        relatedCache = null;
         return Response.json({
           ok: true,
           upserted: {
@@ -432,7 +486,8 @@ export default {
           .bind(String(args.engram_id ?? ""))
           .first();
         if (!row) return jsonRpc(id, textResult("Engram not found.", true));
-        return jsonRpc(id, textResult(JSON.stringify(row, null, 2)));
+        const related = await getRelated(env.DB, String(args.engram_id));
+        return jsonRpc(id, textResult(JSON.stringify(related.length ? { ...row, related } : row, null, 2)));
       }
 
       if (name === "cortex_get_folio") {
@@ -451,7 +506,11 @@ export default {
         const folRows = slug
           ? await env.DB.prepare("SELECT project_slug, title, status, updated_at FROM folios WHERE project_slug = ?").bind(slug).all()
           : await env.DB.prepare("SELECT project_slug, title, status, updated_at FROM folios ORDER BY updated_at DESC").all();
-        return jsonRpc(id, textResult(JSON.stringify({ shelf: "kept", engrams: engRows.results, folios: folRows.results }, null, 2)));
+        const topicRow = slug ? null : await env.DB.prepare("SELECT value FROM settings WHERE key = 'topics'").first<{ value: string }>();
+        const topics = parsed<unknown[]>(topicRow?.value, []);
+        return jsonRpc(id, textResult(JSON.stringify(
+          { shelf: "kept", engrams: engRows.results, folios: folRows.results, ...(topics.length ? { topics } : {}) }, null, 2,
+        )));
       }
 
       if (name === "cortex_digests") {
@@ -470,6 +529,9 @@ export default {
         const title = scrub(String(args.title ?? "").trim()).slice(0, 200);
         const content = scrub(String(args.content ?? "").trim());
         if (!title || !content) return jsonRpc(id, textResult("title and content are required.", true));
+        if ((await writtenToday(env.DB)) >= MAX_DAILY_WRITES_WITH_NOTES) {
+          return jsonRpc(id, textResult(JSON.stringify({ error: "DAILY_WRITE_LIMIT", message: "Not saved: today's write limit is reached. Save it again after 00:00 UTC." }), true));
+        }
         const projectSlug = args.project_slug ? String(args.project_slug).toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 64) : null;
         const tags = Array.isArray(args.tags) ? args.tags.map(String).slice(0, 16) : [];
         const shelf = name === "cortex_save_research" ? "kept" : "saved";
@@ -479,7 +541,7 @@ export default {
         const hash = sha256(`${engramId}\n${shelf}\n${title}\n${content}`);
         const payload = { title, content, project_slug: projectSlug, tags, shelf, created_at: nowIso, idempotency_key: idem };
 
-        await env.DB.batch([
+        await write(env.DB, [
           env.DB.prepare(
             "INSERT INTO engrams (engram_id, created_at, shelf, author_role, source_platform, source_app, title, content, project_slug, tags_json, redacted, sha256, updated_at) " +
               "VALUES (?, ?, ?, 'self', 'manual', 'astral-cortex-cloud', ?, ?, ?, ?, 0, ?, ?)",

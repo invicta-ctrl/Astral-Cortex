@@ -188,3 +188,53 @@ test("astral-cortex-worker D1 row-budget guard: zero UNINDEXED FTS5 deletes and 
   await worker.fetch(new Request(`${ORIGIN}/health`), env);
   expect(queries).toBe(afterCold); // Warm /health must execute 0 D1 queries
 });
+
+test("astral-cortex-worker: related records and topics are shown, unchanged settings write nothing, and the day's write limit holds", async () => {
+  const db = makeMemoryD1();
+  const env: Env = { DB: db, CORTEX_TOKEN: TOKEN, CORTEX_PUBLIC_HOST: HOST };
+  const headers = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", Host: HOST };
+  const post = (path: string, body: object) =>
+    worker.fetch(new Request(`${ORIGIN}${path}`, { method: "POST", headers, body: JSON.stringify(body) }), env);
+  const tool = async (name: string, args: object = {}) =>
+    ((await (await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).json()) as any).result;
+  const setRows = (rows: number) => db.prepare("UPDATE settings SET value = json_set(value, '$.rows', ?) WHERE key = 'writes'").bind(rows).run();
+  const engram = (id: string, redacted = false) => ({
+    engram_id: id, created_at: "2026-12-29T00:00:00Z", shelf: "kept", author_role: "self", source_platform: "claude", source_app: "claude-code",
+    title: `Title ${id}`, content: `About ${id}`, project_slug: null, tags: [], redacted, sha256: id,
+  });
+  const learned = {
+    related: JSON.stringify({ "e-1": ["e-2", "e-3", "e-gone"] }),
+    topics: JSON.stringify([{ words: ["curing", "concrete"], engrams: [{ engram_id: "e-1", title: "Title e-1" }] }]),
+  };
+  expect((await post("/api/sync/push", { engrams: [engram("e-1"), engram("e-2"), engram("e-3", true)], settings: learned })).status).toBe(200);
+
+  const got = JSON.parse((await tool("cortex_get_engram", { engram_id: "e-1" })).content[0].text);
+  expect(got.related.map((r: any) => r.engram_id)).toEqual(["e-2"]); // the redacted and the missing one stay out
+  expect(JSON.parse((await tool("cortex_get_engram", { engram_id: "e-2" })).content[0].text).related).toBeUndefined();
+  expect(JSON.parse((await tool("cortex_spine_snapshot")).content[0].text).topics[0].words).toEqual(["curing", "concrete"]);
+
+  // Every waiting note is marked as taken in one statement.
+  await tool("cortex_save_research", { title: "First", content: "one" });
+  await tool("cortex_save_research", { title: "Second", content: "two" });
+  const outbox = async () => ((await (await worker.fetch(new Request(`${ORIGIN}/api/sync/outbox`, { headers }), env)).json()) as any).items;
+  const waiting = await outbox();
+  expect(waiting.length).toBe(2);
+  await post("/api/sync/outbox/ack", { ids: waiting.map((o: any) => o.id) });
+  expect(await outbox()).toEqual([]);
+
+  // The sync stops first. A note someone asks to save still goes in, until its own limit, and then says it was not saved.
+  await setRows(15_000);
+  expect((await post("/api/sync/push", { engrams: [engram("e-4")] })).status).toBe(429);
+  expect((await tool("cortex_save_research", { title: "Third", content: "three" })).isError).toBe(false);
+  await setRows(20_000);
+  const refused = await tool("cortex_save_research", { title: "Fourth", content: "four" });
+  expect(refused.isError).toBe(true);
+  expect(refused.content[0].text).toContain("Not saved");
+  expect((await outbox()).length).toBe(1);
+
+  // The count cannot be set from outside, one push has a size limit, and a new day starts from nothing.
+  await db.prepare("UPDATE settings SET value = json_set(value, '$.day', '2000-01-01') WHERE key = 'writes'").run();
+  expect((await post("/api/sync/push", { settings: { writes: "nonsense", reading_off: "false" } })).status).toBe(200);
+  expect(JSON.parse((await db.prepare("SELECT value FROM settings WHERE key = 'writes'").first<{ value: string }>())!.value).rows).toBeLessThan(5);
+  expect((await post("/api/sync/push", { engrams: Array.from({ length: 51 }, (_, i) => engram(`x-${i}`)) })).status).toBe(413);
+});
