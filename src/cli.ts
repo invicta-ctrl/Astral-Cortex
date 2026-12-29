@@ -6,6 +6,8 @@ import { exportArchive, restoreArchive } from "./archive.js";
 import { resolveCortexConfig, settingsPath } from "./config.js";
 import { CortexEngine } from "./engine.js";
 import { catchUp, ledgerCounts, moveHome, rebuildCurrentIndex, useHome } from "./home.js";
+import { claimHandoff, packHandoffs, releaseHandoff, setHandoff, showHandoff } from "./handoff.js";
+import { writeWorkspaceIndex } from "./workspace-index.js";
 import {
   AntigravityAdapter,
   ClaudeCodeAdapter,
@@ -82,6 +84,85 @@ function runFolderCommand(cmd: string | undefined, args: string[]): boolean {
       ...(homeDir ? { homeDir } : {}),
     }));
     return true;
+  }
+  if (cmd === "workspace-index") {
+    const rootDir = takeOption(args, "--root");
+    const outDir = takeOption(args, "--out");
+    const vaultDir = takeOption(args, "--vault");
+    print(writeWorkspaceIndex({ rootDir, outDir, vaultDir }));
+    return true;
+  }
+  if (cmd === "handoff" && args[0] && args[0] !== "show") {
+    const [action, ...rest] = args;
+    const flags = {
+      project: undefined as string | undefined,
+      owner: undefined as string | undefined,
+      branch: undefined as string | undefined,
+      head: undefined as string | undefined,
+      next: undefined as string | undefined,
+      sync: undefined as string | undefined,
+      verified: undefined as string | undefined,
+      decisions: [] as string[],
+      blockers: [] as string[],
+      worktrees: undefined as string[] | undefined,
+      ttlHours: undefined as number | undefined,
+      out: undefined as string | undefined,
+      dir: undefined as string | undefined,
+      force: false,
+    };
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i];
+      if (a === "--project" && rest[i + 1]) flags.project = rest[++i];
+      else if (a === "--owner" && rest[i + 1]) flags.owner = rest[++i];
+      else if (a === "--branch" && rest[i + 1]) flags.branch = rest[++i];
+      else if (a === "--head" && rest[i + 1]) flags.head = rest[++i];
+      else if (a === "--next" && rest[i + 1]) flags.next = rest[++i];
+      else if (a === "--sync" && rest[i + 1]) flags.sync = rest[++i];
+      else if (a === "--verified" && rest[i + 1]) flags.verified = rest[++i];
+      else if (a === "--decision" && rest[i + 1]) flags.decisions.push(rest[++i]!);
+      else if (a === "--blocker" && rest[i + 1]) flags.blockers.push(rest[++i]!);
+      else if (a === "--worktrees" && rest[i + 1]) flags.worktrees = rest[++i]!.split(",").map((s) => s.trim()).filter(Boolean);
+      else if (a === "--ttl-hours" && rest[i + 1]) flags.ttlHours = Number(rest[++i]);
+      else if (a === "--out" && rest[i + 1]) flags.out = rest[++i];
+      else if (a === "--dir" && rest[i + 1]) flags.dir = rest[++i];
+      else if (a === "--force") flags.force = true;
+    }
+    if (action === "claim") {
+      if (!flags.project || !flags.owner) throw new Error("Usage: cortex handoff claim --project <slug> --owner <slot> [--ttl-hours 4] [--force] [--dir <dir>]");
+      print(claimHandoff({ project: flags.project, owner: flags.owner, ttlHours: flags.ttlHours, force: flags.force, dir: flags.dir }));
+      return true;
+    }
+    if (action === "release") {
+      if (!flags.project || !flags.owner) throw new Error("Usage: cortex handoff release --project <slug> --owner <slot> [--force] [--dir <dir>]");
+      print(releaseHandoff({ project: flags.project, owner: flags.owner, force: flags.force, dir: flags.dir }));
+      return true;
+    }
+    if (action === "set") {
+      if (!flags.project || !flags.owner || !flags.branch || !flags.head || !flags.next) {
+        throw new Error('Usage: cortex handoff set --project <slug> --owner <slot> --branch <b> --head <sha> --next "..." [--sync ...] [--verified ...] [--decision ...] [--blocker ...] [--worktrees "a,b"] [--force] [--dir <dir>]');
+      }
+      print(setHandoff({
+        project: flags.project,
+        owner: flags.owner,
+        branch: flags.branch,
+        head: flags.head,
+        next: flags.next,
+        sync: flags.sync,
+        verified: flags.verified,
+        decisions: flags.decisions.length > 0 ? flags.decisions : undefined,
+        blockers: flags.blockers.length > 0 ? flags.blockers : undefined,
+        worktrees: flags.worktrees,
+        ttlHours: flags.ttlHours,
+        force: flags.force,
+        dir: flags.dir,
+      }));
+      return true;
+    }
+    if (action === "pack") {
+      print(packHandoffs({ project: flags.project, outPath: flags.out, dir: flags.dir }));
+      return true;
+    }
+    throw new Error(`Unknown handoff action: "${action}". Expected: show|set|claim|release|pack`);
   }
   return false;
 }
@@ -319,12 +400,39 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (cmd === "handoff" && args[0] === "show") {
+      let project: string | undefined;
+      let format: "md" | "json" = "md";
+      let dir: string | undefined;
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === "--project" && args[i + 1]) project = args[++i];
+        else if (args[i] === "--format" && args[i + 1]) {
+          const val = args[++i];
+          if (val !== "md" && val !== "json") throw new Error(`Invalid --format "${val}". Expected: md|json`);
+          format = val;
+        } else if (args[i] === "--dir" && args[i + 1]) dir = args[++i];
+      }
+      const res = showHandoff({ project, format, dir, index: engine.index });
+      process.stdout.write(res.text);
+      return;
+    }
+
     if (cmd === "digest") {
       let outDir: string | undefined;
+      let handoffsDir: string | undefined;
+      let workspaceRoot: string | undefined;
+      let vaultDir: string | undefined;
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--out" && args[i + 1]) outDir = args[++i];
+        else if (args[i] === "--handoffs-dir" && args[i + 1]) handoffsDir = args[++i];
+        else if (args[i] === "--root" && args[i + 1]) workspaceRoot = args[++i];
+        else if (args[i] === "--vault" && args[i + 1]) vaultDir = args[++i];
       }
-      const result = generateDigests(engine.index, outDir);
+      const result = generateDigests(engine.index, outDir, {
+        handoffsDir,
+        workspaceRoot,
+        vaultDir: vaultDir ?? engine.config.vaultDir,
+      });
       print(result);
       return;
     }
@@ -349,7 +457,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud`);
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud, handoff, workspace-index`);
   } finally {
     engine.close();
   }

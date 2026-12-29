@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { sha256Hex } from "../../ledger/crypto.js";
 import {
+  accountTag,
   deriveProjectSlug,
   formatToolSummary,
   isNoiseMessage,
@@ -116,6 +117,7 @@ export class AntigravityAdapter implements SessionAdapter {
     let nextLineIndex = lines.length;
     let hadTruncatedTail = false;
 
+    const accTag = accountTag("agy");
     for (let i = startLine; i < lines.length; i++) {
       const line = lines[i]?.trim();
       if (!line) continue;
@@ -150,7 +152,7 @@ export class AntigravityAdapter implements SessionAdapter {
             author_role: "self",
             content: cleaned,
             occurred_at: occurredAt,
-            tags: ["layer:ai-session"],
+            tags: ["layer:ai-session", accTag],
           });
         }
       } else if (recType === "PLANNER_RESPONSE") {
@@ -162,7 +164,7 @@ export class AntigravityAdapter implements SessionAdapter {
             author_role: "ai",
             content: rawContent,
             occurred_at: occurredAt,
-            tags: ["layer:ai-session"],
+            tags: ["layer:ai-session", accTag],
           });
         }
       } else if (
@@ -182,7 +184,7 @@ export class AntigravityAdapter implements SessionAdapter {
           author_role: "other",
           content: formatToolSummary(toolName, detail),
           occurred_at: occurredAt,
-          tags: ["layer:tool"],
+          tags: ["layer:tool", accTag],
         });
       }
       // SYSTEM_MESSAGE, GENERIC raw tool outputs, etc. are skipped to prevent bloat
@@ -207,7 +209,7 @@ export class AntigravityAdapter implements SessionAdapter {
               author_role: "ai",
               content: `[Artifact: ${art.name}]\n${artText.slice(0, 8000)}`,
               occurred_at: new Date(artStat.mtimeMs).toISOString(),
-              tags: ["layer:artifact"],
+              tags: ["layer:artifact", accTag],
             });
           }
         } catch {

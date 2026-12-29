@@ -1,11 +1,13 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import { sha256Hex } from "../../ledger/crypto.js";
 import {
+  accountTag,
   deriveProjectSlug,
   formatToolSummary,
   isNoiseMessage,
+  resolveAccountRoots,
   stripBase64AndBinary,
   toIsoTimestamp,
 } from "./shared.js";
@@ -39,40 +41,78 @@ export class GeminiCliAdapter implements SessionAdapter {
   readonly id = "gemini-cli" as const;
   readonly sourcePlatform = "gemini" as const;
   readonly sourceApp = "gemini-cli";
+  private readonly fileSlots = new Map<string, string>();
 
-  constructor(private readonly baseDir?: string) {}
+  constructor(private readonly baseDirs?: string | string[], private readonly stateDir?: string) {}
+
+  private resolveRoots() {
+    return resolveAccountRoots({
+      kind: "gemini",
+      explicit: this.baseDirs,
+      envListKey: "GEMINI_CLI_HOMES",
+      envSingleKey: "GEMINI_CLI_HOME",
+      defaultDir: join(homedir(), ".gemini"),
+      stateDir: this.stateDir,
+    });
+  }
+
+  private slotForFile(filePath: string): string {
+    const cached = this.fileSlots.get(filePath);
+    if (cached) return cached;
+    const norm = resolve(filePath).toLowerCase();
+    for (const r of this.resolveRoots()) {
+      const rootKey = resolve(r.dir).toLowerCase();
+      if (norm === rootKey || norm.startsWith(rootKey + sep)) return r.slot;
+    }
+    return "gemini-1";
+  }
 
   discoverFiles(): string[] {
-    const geminiHome = this.baseDir
-      ?? (process.env.GEMINI_CLI_HOME
-        ? join(process.env.GEMINI_CLI_HOME, ".gemini", "tmp")
-        : join(homedir(), ".gemini", "tmp"));
-    if (!existsSync(geminiHome)) return [];
-
+    const seen = new Set<string>();
     const out: string[] = [];
-    let projectDirs;
-    try {
-      projectDirs = readdirSync(geminiHome, { withFileTypes: true });
-    } catch {
-      return out;
-    }
 
-    for (const entry of projectDirs) {
-      if (!entry.isDirectory()) continue;
-      const chatsDir = join(geminiHome, entry.name, "chats");
-      if (!existsSync(chatsDir)) continue;
-      let files;
+    for (const { slot, dir } of this.resolveRoots()) {
+      const dotGeminiTmp = join(dir, ".gemini", "tmp");
+      const directTmp = join(dir, "tmp");
+      // Never walk an entire profile home if tmp/ is absent; allow direct dir only for explicit constructor overrides.
+      const geminiHome = existsSync(dotGeminiTmp)
+        ? dotGeminiTmp
+        : existsSync(directTmp)
+          ? directTmp
+          : this.baseDirs !== undefined
+            ? dir
+            : null;
+      if (!geminiHome || !existsSync(geminiHome)) continue;
+
+      let projectDirs;
       try {
-        files = readdirSync(chatsDir, { withFileTypes: true });
+        projectDirs = readdirSync(geminiHome, { withFileTypes: true });
       } catch {
         continue;
       }
-      for (const f of files) {
-        if (f.isFile() && extname(f.name).toLowerCase() === ".json") {
-          out.push(join(chatsDir, f.name));
+
+      for (const entry of projectDirs) {
+        if (!entry.isDirectory()) continue;
+        const chatsDir = join(geminiHome, entry.name, "chats");
+        if (!existsSync(chatsDir)) continue;
+        let files;
+        try {
+          files = readdirSync(chatsDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const f of files) {
+          if (f.isFile() && extname(f.name).toLowerCase() === ".json") {
+            const full = join(chatsDir, f.name);
+            if (seen.has(full)) continue;
+            seen.add(full);
+            this.fileSlots.set(full, slot);
+            out.push(full);
+          }
         }
       }
     }
+    out.sort((a, b) => a.localeCompare(b));
     return out;
   }
 
@@ -118,6 +158,7 @@ export class GeminiCliAdapter implements SessionAdapter {
     const turns: AdapterTurn[] = [];
     let turnCounter = startIndex * 2;
 
+    const accTag = accountTag(this.slotForFile(filePath));
     for (let i = startIndex; i < rawMessages.length; i++) {
       const item = rawMessages[i];
       if (!item || typeof item !== "object") continue;
@@ -137,7 +178,7 @@ export class GeminiCliAdapter implements SessionAdapter {
             author_role: "self",
             content: text,
             occurred_at: occurredAt,
-            tags: ["layer:ai-session"],
+            tags: ["layer:ai-session", accTag],
           });
         }
       } else if (rawRole === "gemini" || rawRole === "model" || rawRole === "assistant") {
@@ -147,7 +188,7 @@ export class GeminiCliAdapter implements SessionAdapter {
             author_role: "ai",
             content: text,
             occurred_at: occurredAt,
-            tags: ["layer:ai-session"],
+            tags: ["layer:ai-session", accTag],
           });
         }
         const toolCalls = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
@@ -161,7 +202,7 @@ export class GeminiCliAdapter implements SessionAdapter {
             author_role: "other",
             content: formatToolSummary(name, status),
             occurred_at: occurredAt,
-            tags: ["layer:tool"],
+            tags: ["layer:tool", accTag],
           });
         }
       }

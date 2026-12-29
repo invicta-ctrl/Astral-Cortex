@@ -2,7 +2,19 @@
 // Zero open localhost TCP ports. Handles owner-only proposal_approve / proposal_reject.
 import { createInterface } from "node:readline";
 import type { CortexEngine } from "../engine.js";
-import type { AuthorRole, FolioIntent, FolioSection, ShelfFilter } from "../types.js";
+import { verifyFolioCitations } from "../folio/folio.js";
+import { makeProposalId } from "../ledger/ulid.js";
+import { enforcePlasticityGuardrails, updateHebbianWeight, type PlasticEdge } from "../math/plasticity.js";
+import { appendSyncMeta } from "../workers/tier5-sync.js";
+import type { AuthorRole, FolioIntent, FolioSection, Proposal, ShelfFilter, SynapseRelation } from "../types.js";
+
+const ENGRAM_ID_RE = /^eng_[0-9A-HJKMNP-TV-Z]{26}$/;
+const VALID_RELATIONS = new Set<SynapseRelation>(["authored", "provenance", "inferred"]);
+const VALID_PROPOSAL_ACTIONS = new Set<Proposal["action"]>(["append_engram", "link_synapse", "update_folio", "redact_engram"]);
+
+export interface IpcHooks {
+  setSynapseStream?: (enabled: boolean) => boolean;
+}
 
 export interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -18,11 +30,38 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
-export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest): JsonRpcResponse {
+export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest, hooks?: IpcHooks): JsonRpcResponse {
   const params = req.params ?? {};
 
   try {
     switch (req.method) {
+      case "stage_proposal": {
+        const action = String(params.action ?? "") as Proposal["action"];
+        if (!VALID_PROPOSAL_ACTIONS.has(action)) {
+          return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: `Invalid proposal action: "${action}"` } };
+        }
+        if (!params.payload || typeof params.payload !== "object" || Array.isArray(params.payload)) {
+          return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "proposal payload must be an object" } };
+        }
+        const payload = params.payload as Record<string, unknown>;
+        if (action === "update_folio" && Array.isArray(payload.sections)) {
+          const check = verifyFolioCitations(payload.sections as FolioSection[], (id) => engine.index.getCitationMeta(id));
+          if (!check.valid) {
+            return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: check.errors.join("; ") } };
+          }
+        }
+        const proposal: Proposal = {
+          proposal_id: makeProposalId(),
+          client_id: typeof params.client_id === "string" && params.client_id.trim() ? params.client_id.trim() : "owner-desktop-ipc",
+          action,
+          status: "pending",
+          created_at: new Date().toISOString(),
+          payload,
+        };
+        engine.index.saveProposal(proposal);
+        return { jsonrpc: "2.0", id: req.id, result: { proposal } };
+      }
+
       case "proposal_approve": {
         const proposalId = String(params.proposal_id ?? "");
         const note = typeof params.note === "string" ? params.note : null;
@@ -77,6 +116,83 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest): Jso
           const engramId = String(prop.payload.engram_id ?? "");
           const red = engine.redact(engramId);
           applied = { engram_id: red.engram_id, redacted: red.redacted };
+        } else if (prop.action === "link_synapse") {
+          const sourceId = String(prop.payload.source_id ?? "");
+          const targetId = String(prop.payload.target_id ?? "");
+          const relation = String(prop.payload.relation ?? "") as SynapseRelation;
+          const rawWeight = prop.payload.weight === undefined ? 0.5 : Number(prop.payload.weight);
+          if (!ENGRAM_ID_RE.test(sourceId) || !ENGRAM_ID_RE.test(targetId) || !VALID_RELATIONS.has(relation) || !Number.isFinite(rawWeight) || rawWeight < 0 || rawWeight > 1) {
+            return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "Invalid link_synapse payload" } };
+          }
+          const src = engine.index.getCitationMeta(sourceId);
+          const dst = engine.index.getCitationMeta(targetId);
+          if (!src || !dst || src.private || dst.private || src.redacted || dst.redacted) {
+            return { jsonrpc: "2.0", id: req.id, error: { code: -32004, message: "link_synapse source or target Engram missing or restricted" } };
+          }
+          const bounded = relation === "authored"
+            ? rawWeight
+            : updateHebbianWeight(rawWeight, {
+                dt: 0,
+                reward: 0.5,
+                sourceRole: src.author_role,
+                targetRole: dst.author_role,
+                relation,
+              });
+          const existingEdges: PlasticEdge[] = engine.index
+            .getWrittenNeighbors(sourceId)
+            .filter((e) => e.source_id === sourceId && !(e.target_id === targetId && e.relation === relation))
+            .map((e) => {
+              const targetMeta = engine.index.getCitationMeta(e.target_id);
+              return {
+                source_id: e.source_id,
+                target_id: e.target_id,
+                relation: e.relation,
+                weight: e.weight,
+                source_role: src.author_role,
+                target_role: targetMeta?.author_role ?? src.author_role,
+              };
+            });
+          const candidate: PlasticEdge = {
+            source_id: sourceId,
+            target_id: targetId,
+            relation,
+            weight: bounded,
+            source_role: src.author_role,
+            target_role: dst.author_role,
+          };
+          const guarded = enforcePlasticityGuardrails([...existingEdges, candidate]);
+          const keepCandidate = guarded.kept.find((e) => e.source_id === sourceId && e.target_id === targetId && e.relation === relation);
+          if (keepCandidate) {
+            engine.index.upsertSynapse(sourceId, targetId, relation, keepCandidate.weight);
+            appendSyncMeta(engine.config, {
+              type: "synapse",
+              source_id: sourceId,
+              target_id: targetId,
+              relation,
+              weight: keepCandidate.weight,
+              at: new Date().toISOString(),
+            }, engine.ledger);
+          }
+          const keptSet = new Set(guarded.kept.map((e) => `${e.source_id}\0${e.target_id}\0${e.relation}`));
+          for (const ex of existingEdges) {
+            if (!keptSet.has(`${ex.source_id}\0${ex.target_id}\0${ex.relation}`)) {
+              engine.index.deleteSynapse(ex.source_id, ex.target_id, ex.relation);
+              appendSyncMeta(engine.config, {
+                type: "synapse_delete",
+                source_id: ex.source_id,
+                target_id: ex.target_id,
+                relation: ex.relation,
+                at: new Date().toISOString(),
+              }, engine.ledger);
+            }
+          }
+          applied = {
+            source_id: sourceId,
+            target_id: targetId,
+            relation,
+            weight: keepCandidate?.weight ?? bounded,
+            kept: Boolean(keepCandidate),
+          };
         }
 
         const updated = engine.index.updateProposalStatus(proposalId, "approved", note);
@@ -137,6 +253,16 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest): Jso
         };
       }
 
+      case "subscribe_synapses": {
+        const subscribed = hooks?.setSynapseStream ? hooks.setSynapseStream(true) : false;
+        return { jsonrpc: "2.0", id: req.id, result: { subscribed } };
+      }
+
+      case "unsubscribe_synapses": {
+        const subscribed = hooks?.setSynapseStream ? hooks.setSynapseStream(false) : false;
+        return { jsonrpc: "2.0", id: req.id, result: { subscribed } };
+      }
+
       case "focus_node":
       case "highlight_path":
       case "filter_author":
@@ -168,9 +294,21 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest): Jso
 
 export async function runStdioIpcServer(engine: CortexEngine): Promise<void> {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const unsubscribe = engine.policy.synapseBus.subscribe((ev) => {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "synapse_fired", params: ev }) + "\n");
-  });
+  // Opt-in streaming only so synchronous single-read_line() callers never desync.
+  let unsubscribe: (() => void) | null = null;
+  const hooks: IpcHooks = {
+    setSynapseStream(enabled: boolean): boolean {
+      if (enabled && !unsubscribe) {
+        unsubscribe = engine.policy.synapseBus.subscribe((ev) => {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "synapse_fired", params: ev }) + "\n");
+        });
+      } else if (!enabled && unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      return unsubscribe !== null;
+    },
+  };
   console.error("astral-cortex: owner Desktop IPC listening on stdio (newline-delimited JSON-RPC 2.0, zero TCP ports)");
   try {
     for await (const line of rl) {
@@ -179,7 +317,7 @@ export async function runStdioIpcServer(engine: CortexEngine): Promise<void> {
       let resp: JsonRpcResponse;
       try {
         const req = JSON.parse(trimmed) as JsonRpcRequest;
-        resp = handleIpcRequest(engine, req);
+        resp = handleIpcRequest(engine, req, hooks);
       } catch (err) {
         resp = {
           jsonrpc: "2.0",
@@ -190,6 +328,6 @@ export async function runStdioIpcServer(engine: CortexEngine): Promise<void> {
       process.stdout.write(JSON.stringify(resp) + "\n");
     }
   } finally {
-    unsubscribe();
+    hooks.setSynapseStream?.(false);
   }
 }

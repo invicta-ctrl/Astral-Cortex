@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { assertDbOutsideVault, ensureCortexDirs, resolveCortexConfig } from "./config.js";
-import { CortexIndex } from "./index/sqlite.js";
-import { sha256Hex } from "./ledger/crypto.js";
+import { assertNotMoved } from "./home.js";
+import { CortexIndex, type IndexState } from "./index/sqlite.js";
+import { createAtRestCipher, sha256Hex } from "./ledger/crypto.js";
 import { PartitionedLedger } from "./ledger/store.js";
+import { readSyncMeta } from "./workers/tier5-sync.js";
 import type { CortexConfig, Engram } from "./types.js";
 
 export interface SnapshotResult {
@@ -88,16 +90,31 @@ export function createSqliteSnapshot(
 }
 
 /** Decompress a `.sqlite.gz` snapshot to a target SQLite path (for verification/restore). */
-export function extractSqliteSnapshot(snapshotGzPath: string, destDbPath: string): void {
+export function extractSqliteSnapshot(
+  snapshotGzPath: string,
+  destDbPath: string,
+  vaultDir: string | null = process.env.ASTRAL_CORTEX_VAULT ?? null,
+): void {
+  const target = resolve(destDbPath);
+  assertDbOutsideVault(target, vaultDir ? resolve(vaultDir) : null);
+  mkdirSync(dirname(target), { recursive: true });
   const gz = readFileSync(snapshotGzPath);
   const raw = gunzipSync(gz);
-  const tmp = `${destDbPath}.${process.pid}.tmp`;
-  writeFileSync(tmp, raw);
-  renameSync(tmp, destDbPath);
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, raw);
+    for (const suffix of ["-wal", "-shm"]) {
+      rmSync(target + suffix, { force: true });
+    }
+    renameSync(tmp, target);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
-function readNdjsonEngramsFromDir(dir: string): Engram[] {
+function readNdjsonEngramsFromDir(dir: string, keyRef: string | null): Engram[] {
   if (!existsSync(dir)) return [];
+  const cipher = createAtRestCipher(keyRef);
   const out: Engram[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isFile() || !entry.name.endsWith(".ndjson")) continue;
@@ -106,7 +123,7 @@ function readNdjsonEngramsFromDir(dir: string): Engram[] {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        const parsed = JSON.parse(trimmed) as Engram;
+        const parsed = JSON.parse(cipher.unprotect(trimmed)) as Engram;
         if (parsed && typeof parsed.engram_id === "string") out.push(parsed);
       } catch {
         // Ignore malformed lines during deterministic rebuild; quarantine handles bad records.
@@ -118,19 +135,50 @@ function readNdjsonEngramsFromDir(dir: string): Engram[] {
 
 /**
  * Deterministic full rebuild of `cortex.sqlite` from `<homeDir>/ledger` and optional `<vaultDir>/_astral/ledger/{human,ai}`.
- * Produces an identical index regardless of prior SQLite state.
+ * Preserves existing IndexState (folios, proposals, audit, settings/kill switches, bonds) and fails closed if unreadable.
  */
 export function rebuildCortexDatabase(overrides?: Partial<CortexConfig>): RebuildResult {
   const cfg = resolveCortexConfig(overrides);
   assertDbOutsideVault(cfg.dbPath, cfg.vaultDir);
+  assertNotMoved(cfg.homeDir);
   ensureCortexDirs(cfg);
+
+  let preservedState: IndexState | undefined;
+  if (existsSync(cfg.dbPath)) {
+    try {
+      const prev = new CortexIndex(cfg.dbPath);
+      try {
+        preservedState = prev.exportState();
+      } finally {
+        prev.close();
+      }
+    } catch {
+      // Unreadable or damaged index: fail closed so kill switches never silently reopen.
+      preservedState = {
+        folios: [],
+        proposals: [],
+        audit: [],
+        settings: { reading_off: "true", writing_off: "true" },
+        bonds: [],
+      };
+    }
+  }
 
   const sources: string[] = [];
   const byId = new Map<string, Engram>();
 
   if (existsSync(cfg.ledgerDir)) {
     const ledger = new PartitionedLedger(cfg.ledgerDir, cfg.keyRef);
-    for (const eng of ledger.readAll()) {
+    const items = ledger.withWriteLock(() => {
+      try {
+        return ledger.readAll();
+      } catch (err) {
+        throw new Error(
+          `Failed reading ledger directory "${cfg.ledgerDir}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+    for (const eng of items) {
       byId.set(eng.engram_id, eng);
     }
     sources.push(cfg.ledgerDir);
@@ -140,7 +188,7 @@ export function rebuildCortexDatabase(overrides?: Partial<CortexConfig>): Rebuil
     for (const sub of ["human", "ai"]) {
       const dir = join(cfg.vaultDir, "_astral", "ledger", sub);
       if (existsSync(dir)) {
-        for (const eng of readNdjsonEngramsFromDir(dir)) {
+        for (const eng of readNdjsonEngramsFromDir(dir, cfg.keyRef)) {
           if (!byId.has(eng.engram_id)) byId.set(eng.engram_id, eng);
         }
         sources.push(dir);
@@ -157,7 +205,23 @@ export function rebuildCortexDatabase(overrides?: Partial<CortexConfig>): Rebuil
 
   const index = new CortexIndex(cfg.dbPath);
   try {
-    index.rebuild(ordered);
+    index.rebuild(ordered, preservedState);
+    for (const meta of readSyncMeta(cfg.homeDir, cfg.keyRef)) {
+      if (meta.type === "tags") {
+        const target = byId.get(meta.engram_id);
+        if (target && !target.private && !target.redacted) {
+          index.mergeEngramTags(meta.engram_id, meta.tags);
+        }
+      } else if (meta.type === "synapse") {
+        const src = byId.get(meta.source_id);
+        const dst = byId.get(meta.target_id);
+        if (src && dst && !src.private && !src.redacted && !dst.private && !dst.redacted) {
+          index.upsertSynapse(meta.source_id, meta.target_id, meta.relation, meta.weight);
+        }
+      } else if (meta.type === "synapse_delete") {
+        index.deleteSynapse(meta.source_id, meta.target_id, meta.relation);
+      }
+    }
     const total = index.getCounts().total;
     if (total !== ordered.length) {
       throw new Error(`Rebuild count mismatch: indexed ${total} of ${ordered.length} engrams`);

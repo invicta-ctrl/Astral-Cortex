@@ -57,19 +57,27 @@ export function normalizeFolioSlug(slug: string): string {
  */
 export function verifyFolioCitations(
   sections: FolioSection[],
-  resolveEngram: (engramId: string) => Engram | null,
+  resolveEngram: (engramId: string) => Pick<Engram, "author_role" | "private" | "redacted"> | null,
 ): CitationValidationResult {
   const errors: string[] = [];
+  const inlineRefRe = /\[\^(eng_[^\]]+)\]/g;
 
   for (const section of sections) {
     for (let i = 0; i < section.lines.length; i++) {
       const line = section.lines[i];
-      if (!line.citations || line.citations.length === 0) {
+      const citations = line.citations ?? [];
+      for (const match of line.text.matchAll(inlineRefRe)) {
+        const refId = match[1]!;
+        if (!citations.includes(refId)) {
+          errors.push(`Section "${section.id}" line ${i}: inline citation "[^${refId}]" is missing from line.citations`);
+        }
+      }
+      if (citations.length === 0) {
         errors.push(`Section "${section.id}" line ${i}: missing required engram_id citation`);
         continue;
       }
 
-      for (const cid of line.citations) {
+      for (const cid of citations) {
         if (!/^eng_[0-9A-HJKMNP-TV-Z]{26}$/.test(cid)) {
           errors.push(`Section "${section.id}" line ${i}: malformed engram_id "${cid}"`);
           continue;
@@ -77,6 +85,10 @@ export function verifyFolioCitations(
         const eng = resolveEngram(cid);
         if (!eng) {
           errors.push(`Section "${section.id}" line ${i}: cited engram "${cid}" does not exist`);
+          continue;
+        }
+        if (eng.private) {
+          errors.push(`Section "${section.id}" line ${i}: cited engram "${cid}" is private`);
           continue;
         }
         if (eng.redacted) {

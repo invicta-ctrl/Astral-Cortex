@@ -96,10 +96,13 @@ export type IpcCommand =
   | "refresh_graph"
   | "spine_snapshot"
   | "proposal_approve"
-  | "proposal_reject";
+  | "proposal_reject"
+  | "synapse_fired"
+  | "subscribe_synapses"
+  | "unsubscribe_synapses";
 
 export interface IpcEnvelope {
-  ipc_version: "1.2.0";
+  ipc_version: "1.2.0" | "1.2.1";
   request_id: string;
   timestamp: string;
   command: IpcCommand;

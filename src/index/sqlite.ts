@@ -207,6 +207,49 @@ export class CortexIndex {
     `);
     this.ensureV11Columns();
     initLearning(this.db);
+    this.backfillDualFtsIfNeeded();
+  }
+
+  private backfillDualFtsIfNeeded(): void {
+    const countOf = (sql: string) =>
+      Number((this.db.prepare(sql).get() as { c?: number } | undefined)?.c ?? 0);
+    const expectedHuman = countOf(
+      "SELECT COUNT(*) AS c FROM engrams WHERE author_role = 'self' AND private = 0 AND redacted = 0 AND content IS NOT NULL",
+    );
+    const actualHuman = countOf("SELECT COUNT(*) AS c FROM fts_human");
+    const expectedAi = countOf(
+      "SELECT COUNT(*) AS c FROM engrams WHERE author_role = 'ai' AND private = 0 AND redacted = 0 AND content IS NOT NULL",
+    );
+    const actualAi = countOf("SELECT COUNT(*) AS c FROM fts_ai");
+    if (actualHuman === expectedHuman && actualAi === expectedAi) return;
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      if (actualHuman !== expectedHuman) {
+        this.db.exec("DELETE FROM fts_human;");
+        this.db.exec(`
+          INSERT INTO fts_human (engram_id, title, content, tags)
+          SELECT e.engram_id, e.title, e.content,
+            COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.tags_json)), '')
+          FROM engrams e
+          WHERE e.author_role = 'self' AND e.private = 0 AND e.redacted = 0 AND e.content IS NOT NULL
+        `);
+      }
+      if (actualAi !== expectedAi) {
+        this.db.exec("DELETE FROM fts_ai;");
+        this.db.exec(`
+          INSERT INTO fts_ai (engram_id, title, content, tags)
+          SELECT e.engram_id, e.title, e.content,
+            COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.tags_json)), '')
+          FROM engrams e
+          WHERE e.author_role = 'ai' AND e.private = 0 AND e.redacted = 0 AND e.content IS NOT NULL
+        `);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   private ensureV11Columns(): void {
@@ -450,6 +493,26 @@ export class CortexIndex {
       .run(sourceId, targetId, relation, weight);
   }
 
+  deleteSynapse(sourceId: string, targetId: string, relation: SynapseRelation): void {
+    this.db
+      .prepare("DELETE FROM synapses WHERE source_id = ? AND target_id = ? AND relation = ?")
+      .run(sourceId, targetId, relation);
+  }
+
+  /** Fast O(1) lookup for citation verification and guardrail role checks (includes private/redacted flags). */
+  getCitationMeta(engramId: string): Pick<Engram, "engram_id" | "author_role" | "private" | "redacted"> | null {
+    const row = this.db
+      .prepare("SELECT engram_id, author_role, private, redacted FROM engrams WHERE engram_id = ?")
+      .get(engramId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      engram_id: String(row.engram_id),
+      author_role: row.author_role as AuthorRole,
+      private: Boolean(row.private),
+      redacted: Boolean(row.redacted),
+    };
+  }
+
   /** Returns non-private, non-redacted Engrams with zero synapses (orphans). */
   listOrphanEngrams(limit = 50): Array<{ engram_id: string; title: string; author_role: AuthorRole; created_at: string; project_slug: string | null }> {
     const rows = this.db
@@ -470,6 +533,43 @@ export class CortexIndex {
       author_role: String(r.author_role) as AuthorRole,
       created_at: String(r.created_at),
       project_slug: r.project_slug ? String(r.project_slug) : null,
+    }));
+  }
+
+  /** Returns latest non-private, non-redacted saved snippets excluding layer:tool noise. */
+  listRecentSavedSnippets(
+    projectSlug?: string | null,
+    limit = 5,
+  ): Array<{ engram_id: string; project_slug: string | null; author_role: AuthorRole; created_at: string; snippet: string }> {
+    const cap = Math.min(Math.max(1, limit), 20);
+    const clauses = [
+      "private = 0",
+      "redacted = 0",
+      "shelf = 'saved'",
+      "author_role != 'other'",
+      "tags_json NOT LIKE '%\"layer:tool\"%'",
+    ];
+    const params: Array<string | number> = [];
+    if (projectSlug) {
+      clauses.push("project_slug = ?");
+      params.push(projectSlug);
+    }
+    params.push(cap);
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id, project_slug, author_role, created_at, COALESCE(substr(content, 1, 100), '') AS snippet
+        FROM engrams
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY created_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      author_role: r.author_role as AuthorRole,
+      created_at: String(r.created_at),
+      snippet: String(r.snippet).replace(/\s+/g, " ").trim(),
     }));
   }
 
@@ -689,6 +789,7 @@ export class CortexIndex {
     engrams_saved: number;
     kept_leaks: number;
     by_source: Record<string, number>;
+    by_account: Record<string, number>;
   } {
     const counts = this.db
       .prepare(`
@@ -716,12 +817,31 @@ export class CortexIndex {
     const bySource: Record<string, number> = {};
     for (const r of srcRows) bySource[String(r.src)] = Number(r.cnt ?? 0);
 
+    const accRows = this.db
+      .prepare("SELECT tags_json FROM engrams WHERE tags_json LIKE '%\"account:%'")
+      .all() as Array<Record<string, unknown>>;
+    const byAccount: Record<string, number> = {};
+    for (const r of accRows) {
+      try {
+        const tags = JSON.parse(String(r.tags_json ?? "[]")) as string[];
+        for (const t of tags) {
+          if (typeof t === "string" && t.startsWith("account:")) {
+            const slot = t.slice("account:".length);
+            if (slot) byAccount[slot] = (byAccount[slot] ?? 0) + 1;
+          }
+        }
+      } catch {
+        // skip malformed tags_json
+      }
+    }
+
     return {
       engrams_total: Number(counts?.total ?? 0),
       engrams_kept: Number(counts?.kept ?? 0),
       engrams_saved: Number(counts?.saved ?? 0),
       kept_leaks: Number(counts?.leaks ?? 0),
       by_source: bySource,
+      by_account: byAccount,
     };
   }
 
@@ -833,12 +953,43 @@ export class CortexIndex {
 
   /**
    * The links in the records, then at most five learned ones, marked `inferred`: used together first, then about the same
-   * thing. Learned links are never written to the ledger.
+   * thing. Learned links are never written to the ledger. Supports optional BFS depth (1..3).
    */
-  getNeighbors(engramId: string, relation?: SynapseRelation, now?: number): GraphEdge[] {
-    const written = this.writtenNeighbors(engramId, relation);
+  getNeighbors(engramId: string, relation?: SynapseRelation, now?: number, depth = 1): GraphEdge[] {
+    const maxDepth = Math.min(3, Math.max(1, Number.isFinite(depth) ? Math.trunc(depth) : 1));
+    if (maxDepth === 1) {
+      return this.getNeighborsOneHop(engramId, relation, now);
+    }
+    const visited = new Set<string>([engramId]);
+    const edgeKeys = new Set<string>();
+    const out: GraphEdge[] = [];
+    let frontier: string[] = [engramId];
+    for (let d = 0; d < maxDepth && frontier.length > 0; d++) {
+      const nextFrontier: string[] = [];
+      for (const nodeId of frontier) {
+        for (const edge of this.getNeighborsOneHop(nodeId, relation, now)) {
+          const key = `${edge.source_id}\0${edge.target_id}\0${edge.relation}`;
+          if (!edgeKeys.has(key)) {
+            edgeKeys.add(key);
+            out.push(edge);
+          }
+          for (const end of [edge.source_id, edge.target_id]) {
+            if (!visited.has(end)) {
+              visited.add(end);
+              nextFrontier.push(end);
+            }
+          }
+        }
+      }
+      frontier = nextFrontier;
+    }
+    return out;
+  }
+
+  private getNeighborsOneHop(engramId: string, relation?: SynapseRelation, now?: number): GraphEdge[] {
+    const written = this.getWrittenNeighbors(engramId, relation);
     if (relation && relation !== "inferred") return written;
-    const seen = new Set([engramId, ...this.writtenNeighbors(engramId).flatMap((e) => [e.source_id, e.target_id])]);
+    const seen = new Set([engramId, ...this.getWrittenNeighbors(engramId).flatMap((e) => [e.source_id, e.target_id])]);
     const learned: GraphEdge[] = [];
     for (const { engram_id, weight } of [...usedWith(this.db, engramId, MAX_LEARNED, now), ...alike(this.db, engramId, MAX_LEARNED * 2)]) {
       if (seen.has(engram_id) || learned.length === MAX_LEARNED) continue;
@@ -848,7 +999,7 @@ export class CortexIndex {
     return [...written, ...learned];
   }
 
-  private writtenNeighbors(engramId: string, relation?: SynapseRelation): GraphEdge[] {
+  getWrittenNeighbors(engramId: string, relation?: SynapseRelation): GraphEdge[] {
     const relClause = relation ? "AND s.relation = ?" : "";
     const params = relation ? [engramId, engramId, relation] : [engramId, engramId];
     const rows = this.db

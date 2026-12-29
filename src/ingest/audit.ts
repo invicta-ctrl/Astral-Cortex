@@ -23,6 +23,7 @@ export interface AuditReport {
   stale_cursors: number;
   parse_errors_24h: number;
   by_source: Record<string, number>;
+  by_account: Record<string, number>;
   issues: string[];
 }
 
@@ -92,8 +93,8 @@ export function runAudit(engine: CortexEngine, options: AuditOptions = {}): Audi
     issues.push(`Ledger/SQLite parity mismatch: ledger=${ledgerTotal}, sqlite=${idx.engrams_total}`);
   }
 
-  // 2. Coverage & freshness accuracy
-  const adapters = options.adapters ?? createAdapters("all");
+  // 2. Coverage & freshness accuracy (spans all configured profile roots)
+  const adapters = options.adapters ?? createAdapters("all", stateDir);
   const store = readCursors(cursorPath);
   const discovered = new Set<string>();
   for (const adapter of adapters) {
@@ -163,6 +164,7 @@ export function runAudit(engine: CortexEngine, options: AuditOptions = {}): Audi
     stale_cursors: staleCursors,
     parse_errors_24h: parseErrors24h,
     by_source: idx.by_source,
+    by_account: idx.by_account,
     issues,
   };
 }

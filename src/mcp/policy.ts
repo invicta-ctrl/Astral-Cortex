@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
 import type {
   AuthorRole,
   CortexConfig,
@@ -102,20 +104,26 @@ export class McpPolicyService {
       };
     }
 
-    if (TIER_RANK[ctx.tier] < TIER_RANK[requiredTier]) {
+    const clientRank = Object.hasOwn(TIER_RANK, ctx.tier) ? TIER_RANK[ctx.tier] : undefined;
+    const reqRank = Object.hasOwn(TIER_RANK, requiredTier) ? TIER_RANK[requiredTier] : undefined;
+    if (clientRank === undefined || reqRank === undefined || clientRank < reqRank) {
       this.index.logAudit({
         timestamp: new Date().toISOString(),
         client_id: ctx.client_id,
         tier: ctx.tier,
         tool_or_resource: target,
         allowed: false,
-        reason: `INSUFFICIENT_TIER: requires ${requiredTier}, client has ${ctx.tier}`,
+        reason: clientRank === undefined
+          ? `INVALID_TIER: unknown client tier "${String(ctx.tier)}"`
+          : `INSUFFICIENT_TIER: requires ${requiredTier}, client has ${ctx.tier}`,
         returned_ids: [],
       });
       return {
         ok: false,
         error: "INSUFFICIENT_TIER",
-        message: `Client "${ctx.client_id}" tier "${ctx.tier}" lacks required tier "${requiredTier}".`,
+        message: clientRank === undefined
+          ? `Client "${ctx.client_id}" has invalid tier "${String(ctx.tier)}".`
+          : `Client "${ctx.client_id}" tier "${ctx.tier}" lacks required tier "${requiredTier}".`,
       };
     }
 
@@ -216,18 +224,52 @@ export class McpPolicyService {
   }
 
   // --- Group 2: Graph & Proof Verification (read) ---
-  graphNeighbors(ctx: ClientContext, args: { engram_id: string; relation?: SynapseRelation }): PolicyResponse {
+  graphNeighbors(
+    ctx: ClientContext,
+    args: { engram_id: string; relation?: SynapseRelation; depth?: number },
+  ): PolicyResponse {
     const denied = this.guard(ctx, "read", "cortex_graph_neighbors");
     if (denied) return denied;
-    const edges = this.index.getNeighbors(args.engram_id, args.relation);
+    const rawDepth = args.depth ?? 1;
+    const depth = Math.min(3, Math.max(1, Number.isFinite(rawDepth) ? Math.trunc(rawDepth) : 1));
+    const edges = this.index.getNeighbors(args.engram_id, args.relation, undefined, depth);
     const ids = [...new Set(edges.flatMap((e) => [e.source_id, e.target_id]))];
     this.recordAllow(ctx, "cortex_graph_neighbors", ids);
-    return { ok: true, data: { engram_id: args.engram_id, edges } };
+    return { ok: true, data: { engram_id: args.engram_id, depth, edges } };
   }
 
-  verifyProof(ctx: ClientContext, args?: { author_role?: AuthorRole }): PolicyResponse {
+  verifyProof(ctx: ClientContext, args?: { author_role?: AuthorRole; engram_id?: string }): PolicyResponse {
     const denied = this.guard(ctx, "read", "cortex_verify_proof");
     if (denied) return denied;
+    if (args?.engram_id) {
+      const eng = this.ledger.getById(args.engram_id);
+      if (!eng || eng.private) {
+        this.recordAllow(ctx, "cortex_verify_proof", []);
+        return { ok: false, error: "NOT_FOUND_OR_RESTRICTED", message: "Engram not found or restricted." };
+      }
+      const partition = this.ledger.verifyPartition(eng.author_role);
+      const otsPath = eng.crypto.ots_proof_path ?? null;
+      const otsExists = otsPath ? existsSync(otsPath) : false;
+      const merkleValid = !eng.crypto.merkle_batch_id || (otsPath !== null && otsExists);
+      const allValid = partition.valid && merkleValid;
+      this.recordAllow(ctx, "cortex_verify_proof", [eng.engram_id]);
+      return {
+        ok: true,
+        data: {
+          all_valid: allValid,
+          engram_id: eng.engram_id,
+          author_role: eng.author_role,
+          partition_valid: partition.valid,
+          payload_hash: eng.crypto.payload_hash,
+          prev_hash: eng.crypto.prev_hash,
+          envelope_hash: eng.crypto.envelope_hash,
+          merkle_batch_id: eng.crypto.merkle_batch_id ?? null,
+          ots_proof_path: otsPath ? basename(otsPath) : null,
+          ots_proof_exists: otsExists,
+          partitions: [partition],
+        },
+      };
+    }
     const results = args?.author_role ? [this.ledger.verifyPartition(args.author_role)] : this.ledger.verifyAll();
     this.recordAllow(ctx, "cortex_verify_proof", []);
     return { ok: true, data: { all_valid: results.every((r) => r.valid), partitions: results } };

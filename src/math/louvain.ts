@@ -1,8 +1,19 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const DEFAULT_HALF_LIFE_DAYS = 90;
 const MS_PER_DAY = 86_400_000;
+
+function isMetadataTag(tag: string): boolean {
+  return (
+    tag.startsWith("layer:") ||
+    tag.startsWith("src:") ||
+    tag.startsWith("source:") ||
+    tag.startsWith("sess:") ||
+    tag.startsWith("session:") ||
+    tag.startsWith("account:")
+  );
+}
 
 export interface CooccurrenceNode {
   id: string;
@@ -68,6 +79,7 @@ export function buildTimeDecayedCooccurrence(
     const ageDays = Number.isFinite(ts) ? Math.max(0, (nowMs - ts) / MS_PER_DAY) : 0;
     const decay = timeDecayWeight(ageDays, halfLifeDays);
     for (const rawTag of new Set(node.tags.map((t) => t.toLowerCase().trim()).filter(Boolean))) {
+      if (isMetadataTag(rawTag)) continue;
       const list = byTag.get(rawTag) ?? [];
       list.push({ id: node.id, decay });
       byTag.set(rawTag, list);
@@ -219,7 +231,7 @@ export function runLouvainClustering(
       if (!n) continue;
       for (const t of n.tags) {
         const clean = t.toLowerCase().trim();
-        if (!clean || clean.startsWith("layer:") || clean.startsWith("src:") || clean.startsWith("sess:")) continue;
+        if (!clean || isMetadataTag(clean)) continue;
         tagCounts.set(clean, (tagCounts.get(clean) ?? 0) + 1);
       }
     }
@@ -255,8 +267,12 @@ export function runLouvainClustering(
 export function writeVirtualTree(vaultDir: string, tree: VirtualTree): string {
   const dest = join(vaultDir, "_astral", "context", "VIRTUAL_TREE.json");
   mkdirSync(dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(tree, null, 2) + "\n", "utf8");
-  renameSync(tmp, dest);
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(tree, null, 2) + "\n", "utf8");
+    renameSync(tmp, dest);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return dest;
 }

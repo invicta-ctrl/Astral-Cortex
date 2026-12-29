@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { renderStaticLivingFolio } from "../math/jaccard.js";
 import type { Engram, FolioIntent } from "../types.js";
 import { CitationVerifier } from "./tier1-checkers.js";
@@ -45,7 +45,8 @@ export class LedgerWriter {
     const cleanSlug = slug.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "lesson";
     const target = resolve(join(this.vaultDir, "_astral", "ai-brain", category, `${cleanSlug}.md`));
     const allowedRoot = resolve(join(this.vaultDir, "_astral", "ai-brain"));
-    if (!target.startsWith(allowedRoot)) {
+    const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+    if (!norm(target).startsWith(norm(allowedRoot) + sep)) {
       throw new Error(`Dual-layer airgap violation: refused AI-brain write outside ${allowedRoot}`);
     }
     atomicWriteFile(target, markdown);

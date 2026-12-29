@@ -1,7 +1,15 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { packHandoffs } from "../handoff.js";
 import type { CortexIndex } from "../index/sqlite.js";
+import { writeWorkspaceIndex } from "../workspace-index.js";
 import { defaultAiSessionsDir } from "./adapters/index.js";
+
+export interface DigestOptions {
+  handoffsDir?: string;
+  workspaceRoot?: string;
+  vaultDir?: string | null;
+}
 
 export interface DigestResult {
   out_dir: string;
@@ -20,7 +28,7 @@ function capUtf8(text: string, maxBytes = MAX_BYTES): string {
   return cut + "\n...(truncated)\n";
 }
 
-export function generateDigests(index: CortexIndex, outDir?: string): DigestResult {
+export function generateDigests(index: CortexIndex, outDir?: string, options?: DigestOptions): DigestResult {
   const targetDir = outDir ?? join(defaultAiSessionsDir(), "digests");
   mkdirSync(targetDir, { recursive: true });
 
@@ -96,6 +104,21 @@ export function generateDigests(index: CortexIndex, outDir?: string): DigestResu
     writeFileSync(filePath, out.content, "utf8");
     files.push({ name: out.name, path: filePath, bytes: Buffer.byteLength(out.content, "utf8") });
   }
+
+  // 4. handoff-pack.md (<= 2 KB, scrubbed for external paste)
+  const packed = packHandoffs({
+    outPath: join(targetDir, "handoff-pack.md"),
+    dir: options?.handoffsDir,
+  });
+  files.push({ name: "handoff-pack.md", path: packed.out_path, bytes: packed.bytes });
+
+  // 5. workspace-index.md (<= 3.5 KB, optional WORKSPACE_INDEX.json <= 4 KB in vault)
+  const wsIdx = writeWorkspaceIndex({
+    rootDir: options?.workspaceRoot,
+    outDir: targetDir,
+    vaultDir: options?.vaultDir ?? null,
+  });
+  files.push({ name: "workspace-index.md", path: wsIdx.md_path, bytes: wsIdx.md_bytes });
 
   return { out_dir: targetDir, files };
 }

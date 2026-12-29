@@ -4,6 +4,15 @@ import { z } from "zod";
 import type { PermissionTier } from "../types.js";
 import type { ClientContext, McpPolicyService, PolicyResponse } from "./policy.js";
 
+const VALID_CLIENT_TIERS = new Set<PermissionTier>(["read", "suggest", "write"]);
+
+export function parseClientTier(raw: string | undefined): PermissionTier {
+  if (raw === undefined) return "write";
+  const clean = raw.trim();
+  if (VALID_CLIENT_TIERS.has(clean as PermissionTier)) return clean as PermissionTier;
+  throw new Error(`Invalid ASTRAL_CORTEX_CLIENT_TIER "${raw}". Expected: read | suggest | write`);
+}
+
 function toToolResult(res: PolicyResponse) {
   return {
     isError: !res.ok,
@@ -15,7 +24,7 @@ export function createCortexMcpServer(
   policy: McpPolicyService,
   defaultClient: ClientContext = {
     client_id: process.env.ASTRAL_CORTEX_CLIENT_ID ?? "stdio-client",
-    tier: (process.env.ASTRAL_CORTEX_CLIENT_TIER as PermissionTier | undefined) ?? "write",
+    tier: parseClientTier(process.env.ASTRAL_CORTEX_CLIENT_TIER),
   },
 ): McpServer {
   const server = new McpServer({ name: "astral-cortex", version: "0.1.0" });
@@ -58,18 +67,22 @@ export function createCortexMcpServer(
   // Group 2: Graph & Proof Verification
   server.tool(
     "cortex_graph_neighbors",
-    "Return typed synapse neighbors (authored, provenance, inferred) for an Engram.",
+    "Return typed synapse neighbors (authored, provenance, inferred) for an Engram (optional BFS depth 1..3).",
     {
       engram_id: z.string().min(1),
       relation: z.enum(["authored", "provenance", "inferred"]).optional(),
+      depth: z.number().int().min(1).max(3).optional(),
     },
     async (args) => toToolResult(policy.graphNeighbors(defaultClient, args)),
   );
 
   server.tool(
     "cortex_verify_proof",
-    "Verify SHA-256 partition hash chains across the append-only ledger.",
-    { author_role: z.enum(["self", "ai", "other"]).optional() },
+    "Verify SHA-256 partition hash chains across the append-only ledger (or one Engram's chain and Merkle metadata).",
+    {
+      author_role: z.enum(["self", "ai", "other"]).optional(),
+      engram_id: z.string().min(1).optional(),
+    },
     async (args) => toToolResult(policy.verifyProof(defaultClient, args)),
   );
 

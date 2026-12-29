@@ -51,10 +51,10 @@ export function defaultStateDir(): string {
   return join(defaultAiSessionsDir(), "state");
 }
 
-export function createAdapters(source: WatchSourceFilter = "all"): SessionAdapter[] {
+export function createAdapters(source: WatchSourceFilter = "all", stateDir?: string): SessionAdapter[] {
   const all: SessionAdapter[] = [
-    new ClaudeCodeAdapter(),
-    new GeminiCliAdapter(),
+    new ClaudeCodeAdapter(undefined, stateDir),
+    new GeminiCliAdapter(undefined, stateDir),
     new AntigravityAdapter(),
   ];
   if (source === "all") return all;
@@ -177,7 +177,7 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
 
   try {
     const store = readCursors(cursorPath);
-    const adapters = options.adapters ?? createAdapters(source);
+    const adapters = options.adapters ?? createAdapters(source, stateDir);
 
     for (const adapter of adapters) {
       const files = adapter.discoverFiles();

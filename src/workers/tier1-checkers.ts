@@ -45,7 +45,7 @@ export class SchemaChecker {
 export class CitationVerifier {
   verify(
     sections: FolioSection[],
-    resolveEngram: (engramId: string) => Engram | null,
+    resolveEngram: (engramId: string) => Pick<Engram, "author_role" | "private" | "redacted"> | null,
   ): CitationValidationResult {
     return verifyFolioCitations(sections, resolveEngram);
   }

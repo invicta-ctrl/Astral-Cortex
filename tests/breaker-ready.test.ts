@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { assertDbOutsideVault } from "../src/config.js";
 import { CortexEngine } from "../src/engine.js";
+import { verifyFolioCitations } from "../src/folio/folio.js";
+import { handleIpcRequest } from "../src/ipc/server.js";
+import { createAtRestCipher } from "../src/ledger/crypto.js";
 import {
   AUTHORSHIP_BOOST,
+  buildTimeDecayedCooccurrence,
   deduplicateByJaccard,
   enforcePlasticityGuardrails,
   extractTfIdfTags,
@@ -19,6 +24,7 @@ import {
   writeVirtualTree,
   type PlasticEdge,
 } from "../src/math/index.js";
+import { parseClientTier } from "../src/mcp/server.js";
 import { createSqliteSnapshot, extractSqliteSnapshot, rebuildCortexDatabase } from "../src/snapshot.js";
 import {
   CitationVerifier,
@@ -414,6 +420,249 @@ test("Verification Gate 4: Recovery & Redundancy (cortex snapshot + cortex rebui
     assert.equal(list[0].record_id, "rec_broken_1");
     assert.equal(list[0].last_error, "fail #5");
   } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("Audit Fixes A1-A8: fail-closed tier, rebuild state/crypto/sync-meta, dual-FTS backfill, IPC opt-in & handlers, citations, apply_sync guardrails, Louvain filter, depth & engram_id proof", () => {
+  const fx = makeTempFixture("cortex-audit-fixes-");
+  const keyRef = "test-audit-key";
+  const openIndexes: Array<{ close(): void }> = [];
+  const engine = new CortexEngine({ homeDir: fx.homeDir, dbPath: fx.dbPath, vaultDir: fx.vaultDir, keyRef, routerMode: "off" });
+  openIndexes.push(engine);
+
+  try {
+    // A1: Fail-closed client tier validation
+    assert.equal(parseClientTier(undefined), "write");
+    assert.equal(parseClientTier("read"), "read");
+    assert.equal(parseClientTier("suggest"), "suggest");
+    assert.equal(parseClientTier("write"), "write");
+    assert.throws(() => parseClientTier("admin"), /Invalid ASTRAL_CORTEX_CLIENT_TIER/);
+    assert.throws(() => parseClientTier(""), /Invalid ASTRAL_CORTEX_CLIENT_TIER/);
+
+    const badTierRes = engine.policy.search({ client_id: "evil", tier: "admin" as "read" }, { query: "test" });
+    assert.equal(badTierRes.ok, false);
+    assert.equal(badTierRes.error, "INSUFFICIENT_TIER");
+    const protoTierRes = engine.policy.search({ client_id: "evil2", tier: "toString" as "read" }, { query: "test" });
+    assert.equal(protoTierRes.ok, false);
+    assert.equal(protoTierRes.error, "INSUFFICIENT_TIER");
+
+    // Seed graph A -> B -> C (self -> ai -> self) + private node + encrypted vault-only node
+    const a = engine.append({ author_role: "self", shelf: "kept", source_platform: "manual", title: "Node Alpha", content: "Alpha needle for backfill test.", tags: ["alpha"] });
+    const b = engine.append({ author_role: "ai", shelf: "kept", source_platform: "claude", title: "Node Beta", content: "Beta needle for backfill test.", tags: ["beta"], synapses: [{ target_id: a.engram_id, relation: "provenance", weight: 0.8 }] });
+    const c = engine.append({ author_role: "self", shelf: "kept", source_platform: "manual", title: "Node Gamma", content: "Gamma needle for graph depth.", tags: ["gamma"], synapses: [{ target_id: b.engram_id, relation: "authored", weight: 1.0 }] });
+    const priv = engine.append({ author_role: "self", shelf: "kept", source_platform: "manual", title: "Secret Diary", content: "Private secret diary content.", private: true });
+
+    // A5: verifyFolioCitations rejects private Engram AND inline [^eng_...] missing from line.citations
+    const privCheck = verifyFolioCitations(
+      [{ id: "s1", heading: "Self", author_scope: "self", lines: [{ text: "Leak", citations: [priv.engram_id] }] }],
+      (id) => engine.index.getCitationMeta(id),
+    );
+    assert.equal(privCheck.valid, false);
+    assert.ok(privCheck.errors.some((e) => e.includes("is private")));
+
+    const inlineCheck = verifyFolioCitations(
+      [{ id: "s1", heading: "Self", author_scope: "self", lines: [{ text: `Mentions [^${c.engram_id}] inline`, citations: [a.engram_id] }] }],
+      (id) => engine.index.getCitationMeta(id),
+    );
+    assert.equal(inlineCheck.valid, false);
+    assert.ok(inlineCheck.errors.some((e) => e.includes("inline citation") && e.includes(c.engram_id)));
+
+    // A6: cortex_apply_sync skips dangling links, enforces K_max=32 / w_min=0.08 / cross-layer <= 0.65,
+    // counts tags_updated only when new tag added, and does NOT double-write ai_lessons into _astral/ledger/ai/
+    const ctx = { client_id: "sync-agent", tier: "write" as const };
+    const sync1 = engine.policy.applySync(ctx, {
+      tags: [{ engram_id: a.engram_id, tags: ["alpha", "brand-new"] }],
+      links: [
+        { source_id: a.engram_id, target_id: "eng_01ZZZZZZZZZZZZZZZZZZZZZZZZ", relation: "inferred", weight: 0.7 }, // dangling
+        { source_id: a.engram_id, target_id: b.engram_id, relation: "inferred", weight: 0.01 }, // below w_min=0.08 after reward
+        { source_id: a.engram_id, target_id: b.engram_id, relation: "inferred", weight: 0.9 }, // cross-layer capped <= 0.65
+      ],
+      ai_lessons: [{ category: "playbooks", slug: "no-double-write", title: "Single Write", content: "Only canonical ledger + ai-brain markdown." }],
+    });
+    assert.equal(sync1.ok, true);
+    const d1 = sync1.data as { tags_updated: number; links_upserted: number; ai_lessons_saved: Array<{ engram_id: string; ai_brain_path: string | null }> };
+    assert.equal(d1.tags_updated, 1);
+    assert.equal(d1.links_upserted, 1); // dangling skipped, 0.01->0.058 pruned (< w_min 0.08), 0.9->0.65 kept
+    assert.equal(existsSync(join(fx.vaultDir, "_astral", "ledger", "ai", "engrams_ai.ndjson")), false, "Must NOT double-write ai_lessons to vault ledger");
+    assert.ok(d1.ai_lessons_saved[0].ai_brain_path && existsSync(d1.ai_lessons_saved[0].ai_brain_path));
+    const abEdge = engine.index.getWrittenNeighbors(a.engram_id, "inferred").find((e) => e.target_id === b.engram_id);
+    assert.ok(abEdge && abEdge.weight >= 0.08 && abEdge.weight <= 0.65, `Unexpected cross-layer weight: ${abEdge?.weight}`);
+
+    // Re-applying identical tag must report tags_updated === 0
+    const sync2 = engine.policy.applySync(ctx, {
+      tags: [{ engram_id: a.engram_id, tags: ["alpha", "brand-new"] }],
+    });
+    assert.equal((sync2.data as { tags_updated: number }).tags_updated, 0);
+
+    // K_max=32 enforcement via applySync
+    const targets: string[] = [];
+    for (let i = 0; i < 34; i++) {
+      targets.push(engine.append({ author_role: "self", shelf: "kept", source_platform: "manual", title: `Leaf ${i}`, content: `Leaf content ${i}` }).engram_id);
+    }
+    engine.policy.applySync(ctx, {
+      links: targets.map((t, i) => ({ source_id: a.engram_id, target_id: t, relation: "inferred" as const, weight: 0.2 + (i % 5) * 0.1 })),
+    });
+    const aInferred = engine.index.getWrittenNeighbors(a.engram_id, "inferred").filter((e) => e.source_id === a.engram_id);
+    assert.ok(aInferred.length <= 32, `Expected K_max=32 enforced, got ${aInferred.length}`);
+
+    // A4: IPC stage_proposal, proposal_approve(link_synapse), and opt-in subscribe_synapses / unsubscribe_synapses
+    let streamEnabled = false;
+    const hooks = { setSynapseStream: (en: boolean) => (streamEnabled = en) };
+    assert.equal((handleIpcRequest(engine, { jsonrpc: "2.0", id: 10, method: "subscribe_synapses" }, hooks).result as { subscribed: boolean }).subscribed, true);
+    assert.equal(streamEnabled, true);
+    assert.equal((handleIpcRequest(engine, { jsonrpc: "2.0", id: 11, method: "unsubscribe_synapses" }, hooks).result as { subscribed: boolean }).subscribed, false);
+    assert.equal(streamEnabled, false);
+
+    const staged = handleIpcRequest(engine, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "stage_proposal",
+      params: { action: "link_synapse", payload: { source_id: c.engram_id, target_id: a.engram_id, relation: "inferred", weight: 0.8 } },
+    });
+    assert.equal(staged.error, undefined);
+    const propId = (staged.result as { proposal: { proposal_id: string } }).proposal.proposal_id;
+    const approved = handleIpcRequest(engine, { jsonrpc: "2.0", id: 13, method: "proposal_approve", params: { proposal_id: propId } });
+    assert.equal(approved.error, undefined);
+    assert.ok(engine.index.getWrittenNeighbors(c.engram_id, "inferred").some((e) => e.target_id === a.engram_id));
+
+    // A8: cortex_graph_neighbors depth (1 vs 2) and cortex_verify_proof engram_id
+    const n1 = engine.policy.graphNeighbors(ctx, { engram_id: a.engram_id, relation: "provenance", depth: 1 }).data as { edges: unknown[] };
+    const n2 = engine.policy.graphNeighbors(ctx, { engram_id: c.engram_id, depth: 2 }).data as { depth: number; edges: Array<{ source_id: string; target_id: string }> };
+    assert.equal(n1.edges.length, 1);
+    assert.equal(n2.depth, 2);
+    assert.ok(n2.edges.some((e) => e.target_id === a.engram_id));
+
+    const batch = engine.anchorBatch([a.engram_id]);
+    const proofOne = engine.policy.verifyProof(ctx, { engram_id: a.engram_id });
+    assert.equal(proofOne.ok, true);
+    const pData = proofOne.data as { all_valid: boolean; engram_id: string; merkle_batch_id: string; ots_proof_path: string | null; ots_proof_exists: boolean };
+    assert.equal(pData.all_valid, true);
+    assert.equal(pData.engram_id, a.engram_id);
+    assert.equal(pData.merkle_batch_id, batch.batch_id);
+    assert.equal(pData.ots_proof_exists, true);
+    assert.ok(pData.ots_proof_path && !pData.ots_proof_path.includes("/") && !pData.ots_proof_path.includes("\\"), `Expected basename-only ots_proof_path, got ${pData.ots_proof_path}`);
+
+    // Private engram proof probe must fail closed with NOT_FOUND_OR_RESTRICTED
+    const privProof = engine.policy.verifyProof(ctx, { engram_id: priv.engram_id });
+    assert.equal(privProof.ok, false);
+    assert.equal(privProof.error, "NOT_FOUND_OR_RESTRICTED");
+
+    // NaN depth safely defaults to 1
+    const nNan = engine.policy.graphNeighbors(ctx, { engram_id: a.engram_id, relation: "provenance", depth: Number.NaN }).data as { depth: number; edges: unknown[] };
+    assert.equal(nNan.depth, 1);
+    assert.equal(nNan.edges.length, 1);
+
+    // MCP applySync downgrades forged relation="authored" to "inferred"
+    const downgraded = engine.append({ author_role: "self", shelf: "kept", source_platform: "manual", title: "Downgrade Target", content: "Check authored downgrade." });
+    engine.policy.applySync(ctx, {
+      links: [{ source_id: downgraded.engram_id, target_id: b.engram_id, relation: "authored", weight: 0.99 }],
+    });
+    assert.equal(engine.index.getWrittenNeighbors(downgraded.engram_id, "authored").length, 0);
+    const infEdge = engine.index.getWrittenNeighbors(downgraded.engram_id, "inferred").find((e) => e.target_id === b.engram_id);
+    assert.ok(infEdge && infEdge.weight <= 0.65, `Expected downgraded inferred edge <= 0.65, got ${infEdge?.weight}`);
+
+    // A7: Louvain filters metadata tags (layer:*, src:*, source:*, sess:*, session:*, account:*) and leaves no .tmp files
+    const cooc = buildTimeDecayedCooccurrence([
+      { id: "n1", tags: ["layer:ai-session", "src:claude", "source:claude-code", "sess:1", "session:1", "account:claude-1"], created_at: a.created_at },
+      { id: "n2", tags: ["layer:ai-session", "src:claude", "source:claude-code", "sess:1", "session:1", "account:claude-1"], created_at: a.created_at },
+    ]);
+    assert.equal(cooc.length, 0, "Metadata-only tags must produce zero O(k^2) co-occurrence edges");
+    const treePath = writeVirtualTree(fx.vaultDir, runLouvainClustering([{ id: "n1", tags: ["topic"], created_at: a.created_at }]));
+    assert.ok(existsSync(treePath));
+    assert.equal(readdirSync(join(fx.vaultDir, "_astral", "context")).some((f) => f.endsWith(".tmp")), false);
+
+    // A3: Dual-FTS5 auto-backfill on existing DB with cleared fts_human/fts_ai
+    engine.close();
+    openIndexes.length = 0;
+    const rawDb = new DatabaseSync(fx.dbPath);
+    rawDb.exec("DELETE FROM fts_human; DELETE FROM fts_ai;");
+    rawDb.close();
+    const reopened = new CortexEngine({ homeDir: fx.homeDir, dbPath: fx.dbPath, vaultDir: fx.vaultDir, keyRef, routerMode: "off" });
+    openIndexes.push(reopened);
+    assert.ok(reopened.index.searchLayer("human", "backfill").some((h) => h.engram_id === a.engram_id));
+    assert.ok(reopened.index.searchLayer("ai", "backfill").some((h) => h.engram_id === b.engram_id));
+
+    // A2: Preserve IndexState (kill switches, proposals, bonds) + decrypt vault ledger + replay sync-meta
+    reopened.index.setReadingOff(true);
+    reopened.index.setWritingOff(true);
+    reopened.index.noteUsedTogether(a.engram_id, c.engram_id);
+    const propCountBefore = reopened.index.listProposals().length;
+    // Capture live post-eviction K_max=32 edge set to verify synapse_delete tombstones replay faithfully on rebuild
+    const aEdgesBeforeRb = reopened.index.getWrittenNeighbors(a.engram_id, "inferred").filter((e) => e.source_id === a.engram_id);
+    assert.ok(aEdgesBeforeRb.length <= 32);
+    reopened.close();
+    openIndexes.length = 0;
+
+    // Add an encrypted vault-only record + private sync-meta record (which must be skipped on replay)
+    const cipher = createAtRestCipher(keyRef);
+    const vaultEng = { ...a, engram_id: "eng_01VAULTENCRYPTED0000000000", title: "Vault Encrypted", content: "Encrypted vault record." };
+    writeFileSync(join(fx.vaultDir, "_astral", "ledger", "human", "engrams_self.ndjson"), cipher.protect(JSON.stringify(vaultEng)) + "\n", "utf8");
+    const syncMetaFile = join(fx.homeDir, "sync-meta.ndjson");
+    writeFileSync(
+      syncMetaFile,
+      readFileSync(syncMetaFile, "utf8") +
+        cipher.protect(JSON.stringify({ type: "tags", engram_id: priv.engram_id, tags: ["should-not-attach"], at: new Date().toISOString() })) + "\n",
+      "utf8",
+    );
+
+    const rb = rebuildCortexDatabase({ homeDir: fx.homeDir, dbPath: fx.dbPath, vaultDir: fx.vaultDir, keyRef });
+    assert.ok(rb.engrams_rebuilt >= 39);
+    const afterRb = new CortexEngine({ homeDir: fx.homeDir, dbPath: fx.dbPath, vaultDir: fx.vaultDir, keyRef, routerMode: "off" });
+    openIndexes.push(afterRb);
+    assert.equal(afterRb.index.getReadingOff(), true);
+    assert.equal(afterRb.index.getWritingOff(), true);
+    assert.equal(afterRb.index.listProposals().length, propCountBefore);
+    assert.ok(afterRb.index.getPublicEngram(vaultEng.engram_id), "Encrypted vault ledger entry must decrypt and index");
+    const aTags = JSON.parse(String(afterRb.index.getPublicEngram(a.engram_id)?.tags_json ?? "[]")) as string[];
+    assert.ok(aTags.includes("brand-new"), "sync-meta tags must replay across rebuild");
+    const aEdgesAfterRb = afterRb.index.getWrittenNeighbors(a.engram_id, "inferred").filter((e) => e.source_id === a.engram_id);
+    assert.equal(aEdgesAfterRb.length, aEdgesBeforeRb.length, "synapse_delete tombstones must preserve K_max=32 edge count after rebuild");
+    const privRowDb = new DatabaseSync(fx.dbPath);
+    const privTags = JSON.parse(String((privRowDb.prepare("SELECT tags_json FROM engrams WHERE engram_id = ?").get(priv.engram_id) as { tags_json: string }).tags_json)) as string[];
+    privRowDb.close();
+    assert.equal(privTags.includes("should-not-attach"), false, "sync-meta replay must skip private engrams");
+    afterRb.close();
+    openIndexes.length = 0;
+
+    // A2: Damaged DB fails closed (reading_off=true, writing_off=true) on rebuild
+    const badDb = join(fx.root, "damaged-runtime", "cortex.sqlite");
+    mkdirSync(join(fx.root, "damaged-runtime"), { recursive: true });
+    writeFileSync(badDb, "NOT A VALID SQLITE FILE");
+    rebuildCortexDatabase({ homeDir: fx.homeDir, dbPath: badDb, vaultDir: fx.vaultDir, keyRef });
+    const afterBad = new CortexEngine({ homeDir: fx.homeDir, dbPath: badDb, vaultDir: fx.vaultDir, keyRef, routerMode: "off" });
+    openIndexes.push(afterBad);
+    assert.equal(afterBad.index.getReadingOff(), true);
+    assert.equal(afterBad.index.getWritingOff(), true);
+    afterBad.close();
+    openIndexes.length = 0;
+
+    // A2: extractSqliteSnapshot hardens mkdirSync, assertDbOutsideVault, and cleans -wal/-shm
+    const snap = createSqliteSnapshot({
+      homeDir: fx.homeDir,
+      homeSource: "override",
+      ledgerDir: join(fx.homeDir, "ledger"),
+      proofsDir: join(fx.homeDir, "proofs"),
+      dbPath: fx.dbPath,
+      vaultDir: fx.vaultDir,
+      keyRef,
+      routerMode: "off",
+      bridgeNode: null,
+      memoriaUrl: null,
+    });
+    assert.throws(() => extractSqliteSnapshot(snap.snapshot_path, join(fx.vaultDir, "bad.sqlite"), fx.vaultDir));
+    const nestedDest = join(fx.root, "nested", "restore", "cortex.sqlite");
+    mkdirSync(join(fx.root, "nested", "restore"), { recursive: true });
+    writeFileSync(nestedDest + "-wal", "stale-wal");
+    writeFileSync(nestedDest + "-shm", "stale-shm");
+    extractSqliteSnapshot(snap.snapshot_path, nestedDest, fx.vaultDir);
+    assert.ok(existsSync(nestedDest));
+    assert.equal(existsSync(nestedDest + "-wal"), false);
+    assert.equal(existsSync(nestedDest + "-shm"), false);
+  } finally {
+    for (const h of openIndexes) {
+      try { h.close(); } catch { /* ignore */ }
+    }
     rmSync(fx.root, { recursive: true, force: true });
   }
 });

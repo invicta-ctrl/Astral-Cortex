@@ -282,12 +282,16 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       assert.ok(savedRes.stale_folios >= 1);
       assert.equal(engine.index.getFolio("astral-core")?.status, "stale");
 
-      // Digest generation produces 3 deterministic <2KB files
+      // Digest generation produces 4 files (<2KB) + workspace-index.md (<=3.5KB)
       const digestDir = join(dir, "digests");
-      const digest = generateDigests(engine.index, digestDir);
-      assert.equal(digest.files.length, 3);
+      const digest = generateDigests(engine.index, digestDir, {
+        handoffsDir: join(dir, "handoffs"),
+        workspaceRoot: dir,
+      });
+      assert.equal(digest.files.length, 5);
       for (const f of digest.files) {
-        assert.ok(f.bytes > 0 && f.bytes < 2048, `${f.name} must be < 2KB, got ${f.bytes} bytes`);
+        const cap = f.name === "workspace-index.md" ? 3584 : 2048;
+        assert.ok(f.bytes > 0 && f.bytes <= cap, `${f.name} must be <= ${cap} bytes, got ${f.bytes} bytes`);
       }
     } finally {
       engine.close();
@@ -589,6 +593,8 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       join(repoRoot, "src", "ingest", "adapters", "index.ts"),
       join(repoRoot, "src", "ingest", "digest.ts"),
       join(repoRoot, "src", "ingest", "audit.ts"),
+      join(repoRoot, "src", "handoff.ts"),
+      join(repoRoot, "src", "workspace-index.ts"),
       join(repoRoot, "src", "cli.ts"),
     ];
 

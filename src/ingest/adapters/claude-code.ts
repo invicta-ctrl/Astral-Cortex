@@ -1,11 +1,13 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { sha256Hex } from "../../ledger/crypto.js";
 import {
+  accountTag,
   deriveProjectSlug,
   formatToolSummary,
   isNoiseMessage,
+  resolveAccountRoots,
   shortSessionTag,
   stripBase64AndBinary,
   toIsoTimestamp,
@@ -60,18 +62,55 @@ export class ClaudeCodeAdapter implements SessionAdapter {
   readonly id = "claude-code" as const;
   readonly sourcePlatform = "claude" as const;
   readonly sourceApp = "claude-code";
+  private readonly fileSlots = new Map<string, string>();
 
-  constructor(private readonly baseDir?: string) {}
+  constructor(private readonly baseDirs?: string | string[], private readonly stateDir?: string) {}
+
+  private resolveRoots() {
+    return resolveAccountRoots({
+      kind: "claude",
+      explicit: this.baseDirs,
+      envListKey: "CLAUDE_CONFIG_DIRS",
+      envSingleKey: "CLAUDE_CONFIG_DIR",
+      defaultDir: join(homedir(), ".claude"),
+      stateDir: this.stateDir,
+    });
+  }
+
+  private slotForFile(filePath: string): string {
+    const cached = this.fileSlots.get(filePath);
+    if (cached) return cached;
+    const norm = resolve(filePath).toLowerCase();
+    for (const r of this.resolveRoots()) {
+      const rootKey = resolve(r.dir).toLowerCase();
+      if (norm === rootKey || norm.startsWith(rootKey + sep)) return r.slot;
+    }
+    return "claude-1";
+  }
 
   discoverFiles(): string[] {
-    const root = this.baseDir
-      ?? (process.env.CLAUDE_CONFIG_DIR
-        ? join(process.env.CLAUDE_CONFIG_DIR, "projects")
-        : join(homedir(), ".claude", "projects"));
+    const seen = new Set<string>();
     const out: string[] = [];
-    walkJsonl(root, out);
+    for (const { slot, dir } of this.resolveRoots()) {
+      const projectsDir = join(dir, "projects");
+      // Never walk an entire profile home if projects/ is absent; allow direct dir only for explicit constructor overrides.
+      const scanRoot = existsSync(projectsDir)
+        ? projectsDir
+        : this.baseDirs !== undefined
+          ? dir
+          : null;
+      if (!scanRoot) continue;
+      const found: string[] = [];
+      walkJsonl(scanRoot, found);
+      for (const f of found) {
+        if (seen.has(f)) continue;
+        seen.add(f);
+        this.fileSlots.set(f, slot);
+        out.push(f);
+      }
+    }
     // Ingest parent sessions before subagents so subagent turns can link back to parent Engrams.
-    out.sort((a, b) => Number(SUBAGENT_PATH_RE.test(a)) - Number(SUBAGENT_PATH_RE.test(b)));
+    out.sort((a, b) => Number(SUBAGENT_PATH_RE.test(a)) - Number(SUBAGENT_PATH_RE.test(b)) || a.localeCompare(b));
     return out;
   }
 
@@ -127,6 +166,7 @@ export class ClaudeCodeAdapter implements SessionAdapter {
       }
     }
 
+    const accTag = accountTag(this.slotForFile(filePath));
     for (let i = startLine; i < lines.length; i++) {
       const line = lines[i]?.trim();
       if (!line) continue;
@@ -185,7 +225,7 @@ export class ClaudeCodeAdapter implements SessionAdapter {
                 author_role: "other",
                 content: formatToolSummary(String(b.tool_use_id ?? "tool_result"), `error: ${errText}`),
                 occurred_at: occurredAt,
-                tags: ["layer:tool", ...subTags],
+                tags: ["layer:tool", accTag, ...subTags],
               });
             }
           }
@@ -198,7 +238,7 @@ export class ClaudeCodeAdapter implements SessionAdapter {
             author_role: isSubagent ? "ai" : "self",
             content: merged,
             occurred_at: occurredAt,
-            tags: isSubagent ? subTags : ["layer:ai-session"],
+            tags: isSubagent ? [...subTags, accTag] : ["layer:ai-session", accTag],
           });
         }
       } else if (role === "assistant") {
@@ -221,7 +261,7 @@ export class ClaudeCodeAdapter implements SessionAdapter {
                 author_role: "other",
                 content: formatToolSummary(b.name, target),
                 occurred_at: occurredAt,
-                tags: ["layer:tool", ...subTags],
+                tags: ["layer:tool", accTag, ...subTags],
               });
             }
           }
@@ -233,7 +273,7 @@ export class ClaudeCodeAdapter implements SessionAdapter {
             author_role: "ai",
             content: merged,
             occurred_at: occurredAt,
-            tags: isSubagent ? subTags : ["layer:ai-session"],
+            tags: isSubagent ? [...subTags, accTag] : ["layer:ai-session", accTag],
           });
         }
       }

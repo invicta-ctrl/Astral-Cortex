@@ -113,6 +113,121 @@ export function shortSessionTag(sessionId: string): string {
   return `session:${clean || "unknown"}`;
 }
 
+const SAFE_SLOT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export interface ResolvedAccountRoot {
+  slot: string;
+  dir: string;
+}
+
+export function accountTag(slot: string): string {
+  const clean = slot.trim().toLowerCase();
+  return `account:${SAFE_SLOT_RE.test(clean) ? clean : "unknown"}`;
+}
+
+function sanitizeSlot(raw: unknown, fallback: string): string {
+  if (typeof raw !== "string") return fallback;
+  const clean = raw.trim().toLowerCase();
+  return SAFE_SLOT_RE.test(clean) ? clean : fallback;
+}
+
+function dedupeRoots(roots: ResolvedAccountRoot[]): ResolvedAccountRoot[] {
+  const out: ResolvedAccountRoot[] = [];
+  const seen = new Set<string>();
+  for (const r of roots) {
+    const abs = resolve(r.dir);
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ slot: r.slot, dir: abs });
+  }
+  return out;
+}
+
+/**
+ * Resolves multi-account profile roots in strict priority order:
+ * 1. Explicit constructor `explicit` option
+ * 2. Semicolon-separated env list (`CLAUDE_CONFIG_DIRS` / `GEMINI_CLI_HOMES`)
+ * 3. Local `<aiSessionsDir>/state/accounts.json`
+ * 4. Existing single-dir fallback (`CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME` / `defaultDir`)
+ */
+export function resolveAccountRoots(options: {
+  kind: "claude" | "gemini";
+  explicit?: string | string[];
+  envListKey: string;
+  envSingleKey: string;
+  defaultDir: string;
+  stateDir?: string;
+}): ResolvedAccountRoot[] {
+  const { kind, explicit, envListKey, envSingleKey, defaultDir, stateDir } = options;
+
+  // 1. Explicit constructor option
+  if (explicit !== undefined) {
+    const list = (Array.isArray(explicit) ? explicit : [explicit]).map((s) => s.trim()).filter(Boolean);
+    if (list.length > 0) {
+      return dedupeRoots(list.map((dir, i) => ({ slot: `${kind}-${i + 1}`, dir })));
+    }
+  }
+
+  // 2. Semicolon-separated env list
+  const envListRaw = process.env[envListKey];
+  if (envListRaw && envListRaw.trim()) {
+    const parts = envListRaw.split(";").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return dedupeRoots(parts.map((dir, i) => ({ slot: `${kind}-${i + 1}`, dir })));
+    }
+  }
+
+  // 3. Local accounts.json (supports { claude|gemini: [...] }, { claude_config_dirs|gemini_cli_homes: [...] }, and { profiles: [...] })
+  const effectiveStateDir = stateDir
+    ?? join(resolve(process.env.ASTRAL_AI_SESSIONS_DIR ?? resolveAstralSibling("ai-sessions")), "state");
+  const accountsPath = join(effectiveStateDir, "accounts.json");
+  if (existsSync(accountsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(accountsPath, "utf8")) as Record<string, unknown>;
+      const directEntries = parsed[kind] ?? parsed[envListKey.toLowerCase()];
+      const profileEntries = Array.isArray(parsed.profiles)
+        ? parsed.profiles.filter((item) => {
+            if (!item || typeof item !== "object") return false;
+            const prov = String((item as Record<string, unknown>).provider ?? "").toLowerCase();
+            return prov.includes(kind);
+          })
+        : [];
+      const rawEntries = Array.isArray(directEntries) ? directEntries : profileEntries;
+      if (rawEntries.length > 0) {
+        const roots: ResolvedAccountRoot[] = [];
+        for (let i = 0; i < rawEntries.length; i++) {
+          const item = rawEntries[i];
+          const fallback = `${kind}-${i + 1}`;
+          if (typeof item === "string" && item.trim()) {
+            roots.push({ slot: fallback, dir: item.trim() });
+          } else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            if (rec.active === false || rec.enabled === false) continue;
+            const dir = typeof rec.config_dir === "string" && rec.config_dir.trim()
+              ? rec.config_dir.trim()
+              : typeof rec.path === "string" && rec.path.trim()
+                ? rec.path.trim()
+                : typeof rec.dir === "string" && rec.dir.trim()
+                  ? rec.dir.trim()
+                  : "";
+            if (dir) {
+              roots.push({ slot: sanitizeSlot(rec.slot, fallback), dir });
+            }
+          }
+        }
+        if (roots.length > 0) return dedupeRoots(roots);
+      }
+    } catch {
+      // Ignore malformed accounts.json and fall back to single-dir config
+    }
+  }
+
+  // 4. Existing single-dir fallback
+  const single = process.env[envSingleKey]?.trim();
+  return [{ slot: `${kind}-1`, dir: resolve(single || defaultDir) }];
+}
+
 export function sourceTag(sourceApp: string): string {
   const clean = sourceApp
     .toLowerCase()
