@@ -282,13 +282,14 @@ describe("Zero-Token Session Adapters, 3-Layer Separation & Guards", () => {
       assert.ok(savedRes.stale_folios >= 1);
       assert.equal(engine.index.getFolio("astral-core")?.status, "stale");
 
-      // Digest generation produces 4 files (<2KB) + workspace-index.md (<=3.5KB)
+      // Digest generation produces 5 files (<2KB, incl. self-learning-state.json) + workspace-index.md (<=3.5KB)
       const digestDir = join(dir, "digests");
       const digest = generateDigests(engine.index, digestDir, {
         handoffsDir: join(dir, "handoffs"),
         workspaceRoot: dir,
+        stateDir: join(dir, "state"),
       });
-      assert.equal(digest.files.length, 5);
+      assert.equal(digest.files.length, 6);
       for (const f of digest.files) {
         const cap = f.name === "workspace-index.md" ? 3584 : 2048;
         assert.ok(f.bytes > 0 && f.bytes <= cap, `${f.name} must be <= ${cap} bytes, got ${f.bytes} bytes`);

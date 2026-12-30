@@ -123,3 +123,29 @@ export function ensureCortexDirs(cfg: CortexConfig): void {
   mkdirSync(cfg.proofsDir, { recursive: true });
   mkdirSync(resolve(cfg.dbPath, ".."), { recursive: true });
 }
+
+export interface VaultConfig {
+  schema_version?: string;
+  vault_name?: string;
+  exclude_system_readmes?: boolean;
+  exclude_frontmatter?: Record<string, string | boolean | number>;
+  exclude_tags?: string[];
+  exclude_folders?: string[];
+  zones?: Record<string, string | string[]>;
+  [key: string]: unknown;
+}
+
+/** Reads `<vaultDir>/99-System/Memoria/vault.json` read-only when present; returns null if absent or invalid. */
+export function readVaultConfig(vaultDir: string): VaultConfig | null {
+  const configPath = join(vaultDir, "99-System", "Memoria", "vault.json");
+  if (!existsSync(configPath)) return null;
+  try {
+    const raw = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as VaultConfig)
+      : null;
+  } catch {
+    return null;
+  }
+}

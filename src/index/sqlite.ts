@@ -16,7 +16,82 @@ import type {
   SynapseRelation,
 } from "../types.js";
 import { alike, initLearning, strengthen, topicsOf, usedWith, type TopicGroup } from "./learning.js";
-import { cosineSimilarity, NullEmbeddingProvider, type EmbeddingProvider } from "./embeddings.js";
+import {
+  cosineInt8,
+  cosineSimilarity,
+  NullEmbeddingProvider,
+  quantizeInt8,
+  type EmbeddingProvider,
+} from "./embeddings.js";
+import { hasSystemReadmeFrontmatter } from "../workers/tier2-indexers.js";
+
+export interface LearningFeedbackRow {
+  id: number;
+  engram_id: string | null;
+  action: "pin" | "dismiss";
+  scope: string;
+  reason: string | null;
+  ts: string;
+}
+
+const EXCLUDE_SYS_README_TAGS_SQL = (alias = "e") =>
+  `lower(${alias}.tags_json) NOT LIKE '%"system:readme"%' AND lower(${alias}.tags_json) NOT LIKE '%"index:false"%'`;
+
+function hasSystemReadmeTag(tags: readonly string[] | string | null | undefined): boolean {
+  if (!tags) return false;
+  if (typeof tags === "string") {
+    const low = tags.toLowerCase();
+    return low.includes('"system:readme"') || low.includes('"index:false"');
+  }
+  return tags.some((t) => {
+    const low = t.toLowerCase();
+    return low === "system:readme" || low === "index:false";
+  });
+}
+
+export interface HybridSearchInt8Options {
+  modelId?: string;
+  queryVector?: Float32Array | null;
+  shelf?: ShelfFilter;
+  limit?: number;
+  authorRole?: AuthorRole;
+  projectSlug?: string;
+  sourceApp?: string;
+  tag?: string;
+  includeTools?: boolean;
+  includeSubagents?: boolean;
+  includeSystemReadmes?: boolean;
+  mode?: "auto" | "hybrid" | "off";
+  ftsCandidates?: number;
+  minVectorCosine?: number;
+  from?: string;
+  to?: string;
+}
+
+export interface SyncMetaRow {
+  engram_id: string;
+  intent: string;
+  domain: string | null;
+  project_slug: string | null;
+  tags: string[];
+  language_bucket: "en" | "tl-mixed";
+  top1: number;
+  margin: number;
+  abstained: boolean;
+  inferred_synapses: Array<{ target_id: string; weight: number }>;
+  provenance: "auto-onnx" | "auto-rules" | "cloud-ai";
+  model_id: string;
+  ts: string;
+}
+
+export interface EngramVectorRow {
+  engram_id: string;
+  model_id: string;
+  dims: number;
+  quant: Int8Array;
+  scale: number;
+  updated_at: string;
+}
 
 export interface SearchQuery {
   query: string;
@@ -27,6 +102,7 @@ export interface SearchQuery {
   tag?: string;
   include_tools?: boolean;
   include_subagents?: boolean;
+  include_system_readmes?: boolean;
   mode?: "compact" | "full";
   from?: string;
   to?: string;
@@ -140,8 +216,9 @@ export class CortexIndex {
       INSERT INTO engrams (
         engram_id, created_at, author_role, shelf, source_platform, source_app,
         source_conversation_id, idempotency_key, title, content, redacted, private,
-        pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash,
+        is_system_readme
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(engram_id) DO UPDATE SET
         title = excluded.title,
         content = excluded.content,
@@ -149,7 +226,8 @@ export class CortexIndex {
         private = excluded.private,
         shelf = excluded.shelf,
         tags_json = excluded.tags_json,
-        project_slug = excluded.project_slug
+        project_slug = excluded.project_slug,
+        is_system_readme = excluded.is_system_readme
     `);
     this.stmtDelFts = this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?");
     this.stmtDelFtsHuman = this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?");
@@ -259,7 +337,8 @@ export class CortexIndex {
         project_slug TEXT,
         version_of TEXT,
         payload_hash TEXT NOT NULL,
-        envelope_hash TEXT NOT NULL
+        envelope_hash TEXT NOT NULL,
+        is_system_readme INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_engrams_created_at ON engrams(created_at);
@@ -307,6 +386,35 @@ export class CortexIndex {
         vector_blob BLOB NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS engram_vectors (
+        engram_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        quant_int8 BLOB NOT NULL,
+        scale REAL NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (engram_id, model_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_engram_vectors_model ON engram_vectors(model_id);
+
+      CREATE TABLE IF NOT EXISTS sync_meta (
+        engram_id TEXT PRIMARY KEY,
+        intent TEXT NOT NULL,
+        domain TEXT,
+        project_slug TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        language_bucket TEXT NOT NULL,
+        top1 REAL NOT NULL DEFAULT 0,
+        margin REAL NOT NULL DEFAULT 0,
+        abstained INTEGER NOT NULL DEFAULT 0,
+        inferred_synapses_json TEXT NOT NULL DEFAULT '[]',
+        provenance TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        ts TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_meta_intent ON sync_meta(intent);
+      CREATE INDEX IF NOT EXISTS idx_sync_meta_domain ON sync_meta(domain);
+
       CREATE TABLE IF NOT EXISTS folios (
         folio_id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -345,6 +453,16 @@ export class CortexIndex {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS learning_feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        engram_id TEXT,
+        action TEXT NOT NULL CHECK (action IN ('pin', 'dismiss')),
+        scope TEXT NOT NULL DEFAULT 'tagger',
+        reason TEXT,
+        ts TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_learning_feedback_scope_ts ON learning_feedback(scope, ts DESC);
     `);
     this.ensureV11Columns();
     initLearning(this.db);
@@ -405,7 +523,20 @@ export class CortexIndex {
     if (!names.has("idempotency_key")) {
       this.db.exec("ALTER TABLE engrams ADD COLUMN idempotency_key TEXT;");
     }
+    if (!names.has("is_system_readme")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN is_system_readme INTEGER NOT NULL DEFAULT 0;");
+      const existingRows = this.db
+        .prepare("SELECT engram_id, content, tags_json FROM engrams")
+        .all() as Array<{ engram_id?: string; content?: string | null; tags_json?: string }>;
+      const markStmt = this.db.prepare("UPDATE engrams SET is_system_readme = 1 WHERE engram_id = ?");
+      for (const row of existingRows) {
+        if (row.engram_id && (hasSystemReadmeTag(row.tags_json) || hasSystemReadmeFrontmatter(row.content))) {
+          markStmt.run(row.engram_id);
+        }
+      }
+    }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_sys_readme ON engrams(is_system_readme);");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;");
 
     const pCols = this.db.prepare("PRAGMA table_info(proposals)").all() as Array<Record<string, unknown>>;
@@ -437,7 +568,9 @@ export class CortexIndex {
       const next = state ?? this.exportState();
       this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM fts_human; DELETE FROM fts_ai; DELETE FROM synapses;");
       for (const e of engrams) this.indexEngram(e);
-      this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0);");
+      this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
+      this.db.exec("DELETE FROM engram_vectors WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 AND lower(tags_json) NOT LIKE '%\"layer:tool\"%');");
+      this.db.exec("DELETE FROM sync_meta WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
       if (state) this.db.exec("DELETE FROM folios;");
       // Folios last: indexing their project's records marks them stale.
       for (const f of next.folios) this.saveFolio(f);
@@ -464,6 +597,8 @@ export class CortexIndex {
 
   indexEngram(engram: Engram): void {
     const known = this.stmtExistsEngram.get(engram.engram_id);
+    const content = engram.redacted ? null : engram.content;
+    const isSystemReadme = hasSystemReadmeTag(engram.tags) || hasSystemReadmeFrontmatter(content);
     this.stmtUpsertEngram.run(
       engram.engram_id,
       engram.created_at,
@@ -474,7 +609,7 @@ export class CortexIndex {
       engram.source_conversation_id,
       engram.idempotency_key ?? null,
       engram.title,
-      engram.redacted ? null : engram.content,
+      content,
       engram.redacted ? 1 : 0,
       engram.private ? 1 : 0,
       engram.pasted_mixed ? 1 : 0,
@@ -484,10 +619,18 @@ export class CortexIndex {
       engram.version_of,
       engram.crypto.payload_hash,
       engram.crypto.envelope_hash,
+      isSystemReadme ? 1 : 0,
     );
 
-    // Keep FTS5 strictly free of redacted or private payloads. Finding a row there by its ID reads the whole table, so a new
-    // record, which has none, skips it.
+    // Keep FTS5 and vector/sync_meta caches strictly free of redacted, private, layer:tool, or system_readme payloads.
+    const isTool = engram.tags.some((t) => t.toLowerCase() === "layer:tool");
+    if (engram.redacted || engram.private || isTool || isSystemReadme) {
+      this.db.prepare("DELETE FROM engram_vectors WHERE engram_id = ?").run(engram.engram_id);
+      this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engram.engram_id);
+      if (engram.redacted || engram.private || isSystemReadme) {
+        this.db.prepare("DELETE FROM sync_meta WHERE engram_id = ?").run(engram.engram_id);
+      }
+    }
     if (known) {
       this.stmtDelFts.run(engram.engram_id);
       this.stmtDelFtsHuman.run(engram.engram_id);
@@ -516,7 +659,15 @@ export class CortexIndex {
   }
 
   async indexEmbeddingIfAvailable(engram: Engram): Promise<boolean> {
-    if (engram.redacted || engram.private || !engram.content) return false;
+    if (
+      engram.redacted ||
+      engram.private ||
+      !engram.content ||
+      hasSystemReadmeTag(engram.tags) ||
+      hasSystemReadmeFrontmatter(engram.content)
+    ) {
+      return false;
+    }
     const vec = await this.embeddingProvider.embed(`${engram.title}\n${engram.content}`);
     if (!vec) return false;
     const blob = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
@@ -532,12 +683,19 @@ export class CortexIndex {
     this.stmtDelFtsHuman.run(engramId);
     this.stmtDelFtsAi.run(engramId);
     this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM engram_vectors WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM sync_meta WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM bonds WHERE a = ?1 OR b = ?1").run(engramId);
     this.invalidateCaches();
   }
 
   /** Dual-layer FTS5 search directly targeting `fts_human` or `fts_ai`. */
-  searchLayer(layer: "human" | "ai", query: string, limit = 20): Array<{ engram_id: string; title: string; snippet: string; score: number }> {
+  searchLayer(
+    layer: "human" | "ai",
+    query: string,
+    limit = 20,
+    opts?: { includeSystemReadmes?: boolean },
+  ): Array<{ engram_id: string; title: string; snippet: string; score: number }> {
     const safeQuery = query
       .replace(/["*^():]/g, " ")
       .trim()
@@ -547,11 +705,14 @@ export class CortexIndex {
       .join(" OR ");
     if (!safeQuery) return [];
     const table = layer === "human" ? "fts_human" : "fts_ai";
+    const includeSys = opts?.includeSystemReadmes === true;
+    const sysClause = includeSys ? "" : `AND e.is_system_readme = 0 AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}`;
     const rows = this.db
       .prepare(`
-        SELECT engram_id, title, substr(content, 1, 160) AS snippet, (-bm25(${table}, 0.0, 5.0, 1.0, 2.0)) AS score
-        FROM ${table}
-        WHERE ${table} MATCH ?
+        SELECT f.engram_id, f.title, substr(f.content, 1, 160) AS snippet, (-bm25(${table}, 0.0, 5.0, 1.0, 2.0)) AS score
+        FROM ${table} f
+        JOIN engrams e ON e.engram_id = f.engram_id
+        WHERE ${table} MATCH ? AND e.private = 0 AND e.redacted = 0 ${sysClause}
         ORDER BY score DESC
         LIMIT ?
       `)
@@ -572,7 +733,15 @@ export class CortexIndex {
     if (!row) return [];
     const existing: string[] = JSON.parse(String(row.tags_json ?? "[]"));
     const merged = [...new Set([...existing, ...newTags.map((t) => t.trim().toLowerCase()).filter(Boolean)])];
-    this.db.prepare("UPDATE engrams SET tags_json = ? WHERE engram_id = ?").run(JSON.stringify(merged), engramId);
+    const isSysReadme = hasSystemReadmeTag(merged) || hasSystemReadmeFrontmatter(row.content !== null ? String(row.content) : null);
+    this.db
+      .prepare("UPDATE engrams SET tags_json = ?, is_system_readme = ? WHERE engram_id = ?")
+      .run(JSON.stringify(merged), isSysReadme ? 1 : 0, engramId);
+    if (isSysReadme) {
+      this.db.prepare("DELETE FROM engram_vectors WHERE engram_id = ?").run(engramId);
+      this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
+      this.db.prepare("DELETE FROM sync_meta WHERE engram_id = ?").run(engramId);
+    }
     if (!row.private && !row.redacted && row.content !== null) {
       const tagStr = merged.join(" ");
       this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engramId);
@@ -614,6 +783,70 @@ export class CortexIndex {
       .prepare("DELETE FROM synapses WHERE source_id = ? AND target_id = ? AND relation = ?")
       .run(sourceId, targetId, relation);
     this.invalidateCaches();
+  }
+
+  /**
+   * Prunes weak `inferred` synapses strictly below `minWeight`.
+   * Authored and provenance synapses are strictly preserved.
+   */
+  pruneWeakInferredSynapses(minWeight = 0.35, scopedNodeIds?: readonly string[]): number {
+    if (scopedNodeIds && scopedNodeIds.length === 0) return 0;
+    let info: { changes: number | bigint };
+    if (scopedNodeIds && scopedNodeIds.length > 0) {
+      const placeholders = scopedNodeIds.map(() => "?").join(", ");
+      info = this.db
+        .prepare(`
+          DELETE FROM synapses
+          WHERE relation = 'inferred'
+            AND weight < ?
+            AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))
+        `)
+        .run(minWeight, ...scopedNodeIds, ...scopedNodeIds);
+    } else {
+      info = this.db
+        .prepare("DELETE FROM synapses WHERE relation = 'inferred' AND weight < ?")
+        .run(minWeight);
+    }
+    const changes = Number(info.changes ?? 0);
+    if (changes > 0) this.invalidateCaches();
+    return changes;
+  }
+
+  recordLearningFeedback(entry: {
+    engram_id?: string | null;
+    action: "pin" | "dismiss";
+    scope?: string;
+    reason?: string | null;
+    ts?: string;
+  }): LearningFeedbackRow {
+    const scope = entry.scope ?? "tagger";
+    const ts = entry.ts ?? new Date().toISOString();
+    const res = this.db
+      .prepare("INSERT INTO learning_feedback (engram_id, action, scope, reason, ts) VALUES (?, ?, ?, ?, ?)")
+      .run(entry.engram_id ?? null, entry.action, scope, entry.reason ?? null, ts);
+    return {
+      id: Number(res.lastInsertRowid ?? 0),
+      engram_id: entry.engram_id ?? null,
+      action: entry.action,
+      scope,
+      reason: entry.reason ?? null,
+      ts,
+    };
+  }
+
+  listLearningFeedback(scope = "tagger", limit = 500): LearningFeedbackRow[] {
+    const cap = Math.max(1, Math.min(limit, 5000));
+    const rows = this.db
+      .prepare("SELECT id, engram_id, action, scope, reason, ts FROM learning_feedback WHERE scope = ? ORDER BY ts DESC, id DESC LIMIT ?")
+      .all(scope, cap) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      id: Number(r.id),
+      engram_id: r.engram_id ? String(r.engram_id) : null,
+      action: (r.action === "pin" ? "pin" : "dismiss"),
+      scope: String(r.scope),
+      reason: r.reason ? String(r.reason) : null,
+      ts: String(r.ts),
+    }));
   }
 
   /** Fast O(1) lookup for citation verification and guardrail role checks (includes private/redacted flags). */
@@ -752,6 +985,11 @@ export class CortexIndex {
     if (q.include_subagents === false) {
       conditions.push("e.tags_json NOT LIKE '%\"layer:subagent\"%'");
     }
+    const includeSys = q.include_system_readmes === true;
+    if (!includeSys) {
+      conditions.push("e.is_system_readme = 0");
+      conditions.push(EXCLUDE_SYS_README_TAGS_SQL("e"));
+    }
     if (q.from) {
       conditions.push("e.created_at >= ?");
       params.push(q.from);
@@ -818,12 +1056,13 @@ export class CortexIndex {
     const qVec = await this.embeddingProvider.embed(q.query);
     if (!qVec) return ftsHits;
 
+    const sysFilter = q.include_system_readmes === true ? "" : `AND e.is_system_readme = 0 AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}`;
     const embRows = this.db
       .prepare(`
         SELECT emb.engram_id, emb.vector_blob, e.author_role, e.pasted_mixed
         FROM embeddings emb
         JOIN engrams e ON e.engram_id = emb.engram_id
-        WHERE e.private = 0 AND e.redacted = 0
+        WHERE e.private = 0 AND e.redacted = 0 ${sysFilter}
       `)
       .all() as Array<Record<string, unknown>>;
 
@@ -839,6 +1078,425 @@ export class CortexIndex {
     return ftsHits
       .map((h) => ({ ...h, score: h.score + (vecScores.get(h.engram_id) ?? 0) }))
       .sort((a, b) => b.score - a.score);
+  }
+
+  /**
+   * Stores a quantized int8 vector partitioned strictly by (engram_id, model_id).
+   * Refuses/skips private, redacted, missing, invalid-scale, or `layer:tool` (case-insensitive) engrams.
+   */
+  upsertEngramVector(
+    engramId: string,
+    modelId: string,
+    vec: Float32Array | { quant: Int8Array; scale: number; dims?: number },
+    tags?: string[],
+  ): boolean {
+    if (tags && tags.some((t) => t.toLowerCase() === "layer:tool")) {
+      return false;
+    }
+    if (hasSystemReadmeTag(tags)) {
+      return false;
+    }
+    const meta = this.db
+      .prepare("SELECT private, redacted, is_system_readme, tags_json, content FROM engrams WHERE engram_id = ?")
+      .get(engramId) as { private?: number; redacted?: number; is_system_readme?: number; tags_json?: string; content?: string | null } | undefined;
+    if (!meta || Number(meta.private) === 1 || Number(meta.redacted) === 1 || Number(meta.is_system_readme) === 1) {
+      return false;
+    }
+    if (typeof meta.tags_json === "string" && (meta.tags_json.toLowerCase().includes('"layer:tool"') || hasSystemReadmeTag(meta.tags_json))) {
+      return false;
+    }
+    if (hasSystemReadmeFrontmatter(meta.content)) {
+      return false;
+    }
+
+    const { quant, scale } = vec instanceof Float32Array ? quantizeInt8(vec) : { quant: vec.quant, scale: vec.scale };
+    const dims = vec instanceof Float32Array ? vec.length : (vec.dims ?? vec.quant.length);
+    if (dims === 0 || quant.length !== dims || !Number.isFinite(scale) || scale < 0) {
+      return false;
+    }
+    const blob = Buffer.from(quant.buffer, quant.byteOffset, quant.byteLength);
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO engram_vectors (engram_id, model_id, dims, quant_int8, scale, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(engramId, modelId, dims, blob, scale, new Date().toISOString());
+    this.invalidateCaches();
+    return true;
+  }
+
+  /** Reads quantized vectors strictly for a single model_id, excluding private, redacted, layer:tool, and system_readme rows. */
+  getEngramVectors(modelId: string, dims?: number): EngramVectorRow[] {
+    const rows = (dims !== undefined
+      ? this.db
+          .prepare(`
+            SELECT v.engram_id, v.model_id, v.dims, v.quant_int8, v.scale, v.updated_at
+            FROM engram_vectors v
+            INNER JOIN engrams e ON e.engram_id = v.engram_id
+            WHERE v.model_id = ? AND v.dims = ?
+              AND e.private = 0 AND e.redacted = 0 AND e.is_system_readme = 0
+              AND lower(e.tags_json) NOT LIKE '%"layer:tool"%'
+              AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}
+          `)
+          .all(modelId, dims)
+      : this.db
+          .prepare(`
+            SELECT v.engram_id, v.model_id, v.dims, v.quant_int8, v.scale, v.updated_at
+            FROM engram_vectors v
+            INNER JOIN engrams e ON e.engram_id = v.engram_id
+            WHERE v.model_id = ?
+              AND e.private = 0 AND e.redacted = 0 AND e.is_system_readme = 0
+              AND lower(e.tags_json) NOT LIKE '%"layer:tool"%'
+              AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}
+          `)
+          .all(modelId)) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => {
+      const raw = r.quant_int8 as Uint8Array;
+      const quant = new Int8Array(raw.byteLength);
+      quant.set(new Int8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      return {
+        engram_id: String(r.engram_id),
+        model_id: String(r.model_id),
+        dims: Number(r.dims),
+        quant,
+        scale: Number(r.scale),
+        updated_at: String(r.updated_at),
+      };
+    });
+  }
+
+  countEngramVectors(modelId?: string): number {
+    const row = (modelId
+      ? this.db.prepare("SELECT COUNT(*) AS cnt FROM engram_vectors WHERE model_id = ?").get(modelId)
+      : this.db.prepare("SELECT COUNT(*) AS cnt FROM engram_vectors").get()) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /** Lists non-private, non-redacted, non-`layer:tool` engrams lacking a vector for `modelId`. */
+  listUnembeddedEngrams(
+    modelId: string,
+    limit = 50,
+    skipTags?: string[],
+  ): Array<{ engram_id: string; title: string; content: string; tags: string[] }> {
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), 500)) : 50;
+    const blocked = new Set(["layer:tool", "system:readme", "index:false", ...(skipTags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)]);
+    const conds = [
+      "e.private = 0",
+      "e.redacted = 0",
+      "e.is_system_readme = 0",
+      "e.content IS NOT NULL",
+      "NOT EXISTS (SELECT 1 FROM engram_vectors v WHERE v.engram_id = e.engram_id AND v.model_id = ?)",
+    ];
+    const params: Array<string | number> = [modelId];
+    for (const tag of blocked) {
+      conds.push("lower(e.tags_json) NOT LIKE ?");
+      params.push(`%"${tag.replace(/[%_"]/g, "")}"%`);
+    }
+    params.push(Math.min(cap * 2 + 50, 1000));
+    const rows = this.db
+      .prepare(`
+        SELECT e.engram_id, e.title, e.content, e.tags_json
+        FROM engrams e
+        WHERE ${conds.join(" AND ")}
+        ORDER BY e.created_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows
+      .filter((r) => !hasSystemReadmeFrontmatter(String(r.content ?? "")))
+      .slice(0, cap)
+      .map((r) => ({
+        engram_id: String(r.engram_id),
+        title: String(r.title),
+        content: String(r.content ?? ""),
+        tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+      }));
+  }
+
+  /** Lists non-private, non-redacted, non-`layer:tool` engrams eligible for Option A normalization/tagging. */
+  listPublicEngramsForTagging(
+    limit = 50,
+    opts?: { authorRole?: AuthorRole; skipExisting?: boolean },
+  ): Array<{
+    engram_id: string;
+    title: string;
+    content: string;
+    author_role: AuthorRole;
+    shelf: Shelf;
+    tags: string[];
+    project_slug: string | null;
+  }> {
+    const cap = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), 500)) : 50;
+    const conds = [
+      "e.private = 0",
+      "e.redacted = 0",
+      "e.is_system_readme = 0",
+      "e.content IS NOT NULL",
+      "lower(e.tags_json) NOT LIKE '%\"layer:tool\"%'",
+      EXCLUDE_SYS_README_TAGS_SQL("e"),
+    ];
+    const params: Array<string | number> = [];
+    if (opts?.authorRole) {
+      conds.push("e.author_role = ?");
+      params.push(opts.authorRole);
+    }
+    if (opts?.skipExisting !== false) {
+      conds.push("NOT EXISTS (SELECT 1 FROM sync_meta m WHERE m.engram_id = e.engram_id)");
+    }
+    params.push(Math.min(cap * 2 + 50, 1000));
+    const rows = this.db
+      .prepare(`
+        SELECT e.engram_id, e.title, e.content, e.author_role, e.shelf, e.tags_json, e.project_slug
+        FROM engrams e
+        WHERE ${conds.join(" AND ")}
+        ORDER BY e.created_at DESC
+        LIMIT ?
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows
+      .filter((r) => !hasSystemReadmeFrontmatter(String(r.content ?? "")))
+      .slice(0, cap)
+      .map((r) => ({
+        engram_id: String(r.engram_id),
+        title: String(r.title),
+        content: String(r.content ?? ""),
+        author_role: r.author_role as AuthorRole,
+        shelf: (r.shelf as Shelf) ?? "kept",
+        tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+        project_slug: r.project_slug ? String(r.project_slug) : null,
+      }));
+  }
+
+  upsertSyncMeta(record: SyncMetaRow): void {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO sync_meta (
+          engram_id, intent, domain, project_slug, tags_json, language_bucket,
+          top1, margin, abstained, inferred_synapses_json, provenance, model_id, ts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        record.engram_id,
+        record.intent,
+        record.domain,
+        record.project_slug,
+        JSON.stringify(record.tags),
+        record.language_bucket,
+        record.top1,
+        record.margin,
+        record.abstained ? 1 : 0,
+        JSON.stringify(record.inferred_synapses),
+        record.provenance,
+        record.model_id,
+        record.ts,
+      );
+    this.invalidateCaches();
+  }
+
+  getSyncMeta(engramId: string): SyncMetaRow | null {
+    const r = this.db.prepare("SELECT * FROM sync_meta WHERE engram_id = ?").get(engramId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return this.mapSyncMetaRow(r);
+  }
+
+  listSyncMeta(limit = 100): SyncMetaRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM sync_meta ORDER BY ts DESC LIMIT ?")
+      .all(Math.max(1, Math.min(limit, 5000))) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncMetaRow(r));
+  }
+
+  private mapSyncMetaRow(r: Record<string, unknown>): SyncMetaRow {
+    return {
+      engram_id: String(r.engram_id),
+      intent: String(r.intent),
+      domain: r.domain ? String(r.domain) : null,
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+      language_bucket: (r.language_bucket === "tl-mixed" ? "tl-mixed" : "en"),
+      top1: Number(r.top1 ?? 0),
+      margin: Number(r.margin ?? 0),
+      abstained: Boolean(r.abstained),
+      inferred_synapses: JSON.parse(String(r.inferred_synapses_json ?? "[]")) as Array<{ target_id: string; weight: number }>,
+      provenance: (r.provenance as SyncMetaRow["provenance"]) ?? "auto-rules",
+      model_id: String(r.model_id),
+      ts: String(r.ts),
+    };
+  }
+
+  /**
+   * Two-stage hybrid search strictly isolated by (model_id, dims).
+   * - Stage 1: FTS5 top-500 lexical candidates (excluding private/redacted).
+   * - Stage 2: Rerank via int8 cosine + surface pure semantic/Taglish matches from engram_vectors
+   *   WHERE model_id = ? AND dims = ? ONLY. Never compares across models or dimensions.
+   * Seamlessly falls back to pure FTS5 when mode === "off", queryVector is absent, or no vectors exist.
+   */
+  hybridSearchInt8(query: string, opts: HybridSearchInt8Options = {}): SearchHit[] {
+    const limit = opts.limit ?? 20;
+    const ftsLimit = Math.max(limit, Math.min(opts.ftsCandidates ?? 500, 1000));
+    const ftsHits = this.search({
+      query,
+      author_role: opts.authorRole,
+      shelf: opts.shelf,
+      project_slug: opts.projectSlug,
+      source_app: opts.sourceApp,
+      tag: opts.tag,
+      include_tools: opts.includeTools,
+      include_subagents: opts.includeSubagents,
+      include_system_readmes: opts.includeSystemReadmes,
+      from: opts.from,
+      to: opts.to,
+      limit: ftsLimit,
+    });
+
+    const mode = opts.mode ?? "auto";
+    if (mode === "off" || !opts.queryVector || !opts.modelId || opts.queryVector.length === 0) {
+      return ftsHits.slice(0, limit);
+    }
+
+    const qDims = opts.queryVector.length;
+    const { quant: qQuant, scale: qScale } = quantizeInt8(opts.queryVector);
+    if (qScale === 0) {
+      return ftsHits.slice(0, limit);
+    }
+
+    const conds = ["e.private = 0", "e.redacted = 0", "v.model_id = ?", "v.dims = ?"];
+    const params: Array<string | number> = [opts.modelId, qDims];
+    if (opts.authorRole) {
+      conds.push("e.author_role = ?");
+      params.push(opts.authorRole);
+    }
+    if (opts.shelf && opts.shelf !== "all") {
+      conds.push("e.shelf = ?");
+      params.push(opts.shelf);
+    }
+    if (opts.projectSlug) {
+      conds.push("e.project_slug = ?");
+      params.push(opts.projectSlug);
+    }
+    if (opts.sourceApp) {
+      conds.push("e.source_app = ?");
+      params.push(opts.sourceApp);
+    }
+    if (opts.tag) {
+      conds.push("e.tags_json LIKE ?");
+      params.push(`%"${opts.tag.replace(/[%_"]/g, "")}"%`);
+    }
+    if (!opts.includeTools && opts.authorRole !== "other") {
+      conds.push("lower(e.tags_json) NOT LIKE '%\"layer:tool\"%'");
+    }
+    if (opts.includeSubagents === false) {
+      conds.push("lower(e.tags_json) NOT LIKE '%\"layer:subagent\"%'");
+    }
+    const includeSys = opts.includeSystemReadmes === true;
+    if (!includeSys) {
+      conds.push("e.is_system_readme = 0");
+      conds.push(EXCLUDE_SYS_README_TAGS_SQL("e"));
+    }
+    if (opts.from) {
+      conds.push("e.created_at >= ?");
+      params.push(opts.from);
+    }
+    if (opts.to) {
+      conds.push("e.created_at <= ?");
+      params.push(opts.to);
+    }
+
+    const vecRows = this.db
+      .prepare(`
+        SELECT
+          v.engram_id,
+          v.quant_int8,
+          v.scale,
+          e.title,
+          COALESCE(substr(e.content, 1, 160), '') AS snippet,
+          e.author_role,
+          e.shelf,
+          e.source_platform,
+          e.source_app,
+          e.created_at,
+          e.project_slug,
+          e.pasted_mixed
+        FROM engram_vectors v
+        JOIN engrams e ON e.engram_id = v.engram_id
+        WHERE ${conds.join(" AND ")}
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    if (vecRows.length === 0) {
+      return ftsHits.slice(0, limit);
+    }
+
+    // Reciprocal Rank Fusion (RRF, k=60) so irrelevant low-cosine embedded docs never outrank
+    // unembedded #1 exact FTS5 matches, while strong semantic/Taglish vector matches lift cleanly into top-5.
+    const RRF_K = 60;
+    const minCosine = opts.minVectorCosine ?? 0.25;
+
+    const ftsRankMap = new Map<string, { rank: number; hit: SearchHit }>();
+    for (let i = 0; i < ftsHits.length; i++) {
+      ftsRankMap.set(ftsHits[i]!.engram_id, { rank: i + 1, hit: ftsHits[i]! });
+    }
+
+    const vecCandidates: Array<{
+      id: string;
+      sim: number;
+      hit: SearchHit;
+      boost: number;
+    }> = [];
+
+    for (const r of vecRows) {
+      const id = String(r.engram_id);
+      const raw = r.quant_int8 as Uint8Array;
+      // Guard corrupt BLOBs whose byte length does not match query dims (never crash search).
+      if (raw.byteLength !== qDims) continue;
+      const quant = new Int8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      const sim = cosineInt8(qQuant, qScale, quant, Number(r.scale));
+      if (!Number.isFinite(sim) || sim < minCosine) continue;
+
+      const authorRole = r.author_role as AuthorRole;
+      const shelf = (r.shelf as Shelf) ?? "kept";
+      const pastedMixed = Boolean(r.pasted_mixed);
+      const boost = (authorRole === "self" && !pastedMixed ? 1.3 : 1.0) * (shelf === "kept" ? 1.15 : 1.0);
+      const hit: SearchHit = ftsRankMap.get(id)?.hit ?? {
+        engram_id: id,
+        title: String(r.title),
+        snippet: String(r.snippet),
+        author_role: authorRole,
+        shelf,
+        source_platform: String(r.source_platform),
+        source_app: r.source_app ? String(r.source_app) : null,
+        created_at: String(r.created_at),
+        project_slug: r.project_slug ? String(r.project_slug) : null,
+        pasted_mixed: pastedMixed,
+        score: 0,
+      };
+      vecCandidates.push({ id, sim, hit, boost });
+    }
+
+    vecCandidates.sort((a, b) => b.sim - a.sim);
+    const vecRankMap = new Map<string, { rank: number; hit: SearchHit; sim: number; boost: number }>();
+    for (let i = 0; i < vecCandidates.length; i++) {
+      const c = vecCandidates[i]!;
+      vecRankMap.set(c.id, { rank: i + 1, hit: c.hit, sim: c.sim, boost: c.boost });
+    }
+
+    const allIds = new Set<string>([...ftsRankMap.keys(), ...vecRankMap.keys()]);
+    const fused: SearchHit[] = [];
+    for (const id of allIds) {
+      const fEntry = ftsRankMap.get(id);
+      const vEntry = vecRankMap.get(id);
+      const baseHit = fEntry?.hit ?? vEntry!.hit;
+      const boost = (baseHit.author_role === "self" && !baseHit.pasted_mixed ? 1.3 : 1.0) * (baseHit.shelf === "kept" ? 1.15 : 1.0);
+      const rrf = (fEntry ? 1.05 / (RRF_K + fEntry.rank) : 0) + (vEntry ? 1.0 / (RRF_K + vEntry.rank) : 0);
+      fused.push({ ...baseHit, score: Number((rrf * boost).toFixed(6)) });
+    }
+
+    return fused
+      .sort((a, b) => b.score - a.score || (b.created_at < a.created_at ? -1 : 1))
+      .slice(0, limit);
   }
 
   queryChronological(options?: { from?: string; to?: string; author_role?: AuthorRole; project_slug?: string; limit?: number }): Array<Record<string, unknown>> {
@@ -953,9 +1611,10 @@ export class CortexIndex {
 
   /** Updates an existing artifact pointer card in-place in the index without duplicating rows. */
   updateArtifactPointerIndex(engramId: string, title: string, content: string, tags: string[], projectSlug: string | null): void {
+    const isSysReadme = hasSystemReadmeTag(tags) || hasSystemReadmeFrontmatter(content);
     this.db
-      .prepare("UPDATE engrams SET title = ?, content = ?, tags_json = ?, project_slug = ?, created_at = ? WHERE engram_id = ?")
-      .run(title, content, JSON.stringify(tags), projectSlug, new Date().toISOString(), engramId);
+      .prepare("UPDATE engrams SET title = ?, content = ?, tags_json = ?, project_slug = ?, created_at = ?, is_system_readme = ? WHERE engram_id = ?")
+      .run(title, content, JSON.stringify(tags), projectSlug, new Date().toISOString(), isSysReadme ? 1 : 0, engramId);
     this.stmtDelFts.run(engramId);
     this.stmtDelFtsHuman.run(engramId);
     this.stmtDelFtsAi.run(engramId);
@@ -1215,8 +1874,8 @@ export class CortexIndex {
   getSpineSnapshot(limit = 100, shelf: ShelfFilter = "kept"): SpineSnapshotResponse {
     const shelfClause = shelf === "all" ? "" : "AND shelf = ?";
     const countRow = (shelf === "all"
-      ? this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0").get()
-      : this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 AND shelf = ?").get(shelf)) as Record<string, unknown>;
+      ? this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0").get()
+      : this.db.prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 AND shelf = ?").get(shelf)) as Record<string, unknown>;
     const totalNodes = Number(countRow?.cnt ?? 0);
 
     const params: Array<string | number> = shelf === "all" ? [limit] : [shelf, limit];
@@ -1224,7 +1883,7 @@ export class CortexIndex {
       .prepare(`
         SELECT engram_id, title, author_role, created_at, project_slug
         FROM engrams
-        WHERE private = 0 AND redacted = 0 ${shelfClause}
+        WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 ${shelfClause}
         ORDER BY created_at ASC
         LIMIT ?
       `)
@@ -1428,6 +2087,24 @@ export class CortexIndex {
 
   setWritingOff(off: boolean): void {
     this.setSetting("writing_off", off ? "true" : "false");
+  }
+
+  countPersonalEngrams(opts?: { includeSystemReadmes?: boolean }): number {
+    const includeSys = opts?.includeSystemReadmes === true;
+    const row = (includeSys
+      ? this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 AND lower(tags_json) NOT LIKE '%\"layer:tool\"%'")
+          .get()
+      : this.db
+          .prepare(`
+            SELECT COUNT(*) AS cnt
+            FROM engrams e
+            WHERE e.private = 0 AND e.redacted = 0 AND e.is_system_readme = 0
+              AND lower(e.tags_json) NOT LIKE '%"layer:tool"%'
+              AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}
+          `)
+          .get()) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   getCounts(): { total: number; public: number; private: number; redacted: number; folios: number; proposals: number } {

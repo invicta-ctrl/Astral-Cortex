@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { ArtifactType, CortexEngine } from "../../engine.js";
@@ -16,9 +16,32 @@ export * from "./types.js";
 
 export type WatchSourceFilter = "claude" | "gemini" | "antigravity" | "all";
 
+export interface ImportedArchiveReceipt {
+  path: string;
+  moved_to?: string;
+  sha256: string;
+  provider: string;
+  ingested: number;
+  skipped_duplicates: number;
+  quarantined: number;
+  imported_at: string;
+}
+
 export interface CursorStore {
   version: 1;
   cursors: Record<string, CursorEntry>;
+  imported_archives?: Record<string, ImportedArchiveReceipt>;
+}
+
+export interface ImportDropReport {
+  archives_scanned: number;
+  archives_ingested: number;
+  archives_skipped: number;
+  archives_quarantined: number;
+  turns_ingested: number;
+  skipped_duplicates: number;
+  secrets_scrubbed: number;
+  errors: string[];
 }
 
 export interface WatchOptions {
@@ -39,6 +62,10 @@ export interface WatchReport {
   skipped_duplicates: number;
   secrets_scrubbed: number;
   artifacts_indexed?: number;
+  archives_scanned?: number;
+  archives_ingested?: number;
+  archives_skipped?: number;
+  archives_quarantined?: number;
   errors: string[];
 }
 
@@ -183,7 +210,11 @@ export function readCursors(cursorPath: string): CursorStore {
   try {
     const parsed = JSON.parse(readFileSync(cursorPath, "utf8")) as CursorStore;
     if (parsed && typeof parsed === "object" && parsed.cursors && typeof parsed.cursors === "object") {
-      return { version: 1, cursors: parsed.cursors };
+      const store: CursorStore = { version: 1, cursors: parsed.cursors };
+      if (parsed.imported_archives && typeof parsed.imported_archives === "object" && !Array.isArray(parsed.imported_archives)) {
+        store.imported_archives = parsed.imported_archives;
+      }
+      return store;
     }
   } catch {
     // ignore corrupt cursor file, rebuild cleanly
@@ -262,6 +293,152 @@ function releaseLock(lockPath: string): void {
   } catch {
     // ignore
   }
+}
+
+const DROP_ARCHIVE_EXTENSIONS = new Set([".zip", ".rar", ".json", ".html", ".htm", ".md", ".markdown", ".txt"]);
+
+function hashFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolvePromise(hash.digest("hex")));
+  });
+}
+
+function moveToArchiveSubdir(filePath: string, dropFolder: string, subdir: "imported" | "quarantined"): string {
+  const targetDir = join(dropFolder, subdir);
+  mkdirSync(targetDir, { recursive: true });
+  const ext = extname(filePath);
+  const stem = basename(filePath, ext);
+  let target = join(targetDir, basename(filePath));
+  if (existsSync(target)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    target = join(targetDir, `${stem}-${stamp}${ext}`);
+  }
+  renameSync(filePath, target);
+  return target;
+}
+
+export function defaultImportDropFolders(stateDir?: string): string[] {
+  const effectiveStateDir = stateDir ?? defaultStateDir();
+  const importsDir = process.env.ASTRAL_IMPORTS_DIR
+    ? resolve(process.env.ASTRAL_IMPORTS_DIR)
+    : join(dirname(effectiveStateDir), "imports");
+  const vaultDropzone = process.env.ASTRAL_VAULT_DROPZONE
+    ? resolve(process.env.ASTRAL_VAULT_DROPZONE)
+    : (process.env.ASTRAL_CORTEX_VAULT
+      ? join(resolve(process.env.ASTRAL_CORTEX_VAULT), "90-Imports", "Dropzone")
+      : null);
+  const folders = [importsDir];
+  if (vaultDropzone) {
+    const normImports = process.platform === "win32" ? importsDir.toLowerCase() : importsDir;
+    const normDrop = process.platform === "win32" ? vaultDropzone.toLowerCase() : vaultDropzone;
+    if (normDrop !== normImports) folders.push(vaultDropzone);
+  }
+  return folders;
+}
+
+/**
+ * Scans watched import drop folders for archive drops (.zip, .rar, .json, .html, .md),
+ * skips SHA-256 duplicates already recorded in ingest-cursors.json, ingests with "auto",
+ * records receipt, and moves processed files into `<dropFolder>/imported/`.
+ */
+export async function sweepImportDropFolders(
+  engine: CortexEngine,
+  options: { dropFolders?: string[]; dryRun?: boolean; stateDir?: string } = {},
+): Promise<ImportDropReport> {
+  const stateDir = options.stateDir ?? defaultStateDir();
+  const cursorPath = join(stateDir, "ingest-cursors.json");
+  const lockPath = join(stateDir, "ingest-watch.lock");
+  const dryRun = Boolean(options.dryRun);
+  const dropFolders = options.dropFolders ?? defaultImportDropFolders(stateDir);
+
+  const out: ImportDropReport = {
+    archives_scanned: 0,
+    archives_ingested: 0,
+    archives_skipped: 0,
+    archives_quarantined: 0,
+    turns_ingested: 0,
+    skipped_duplicates: 0,
+    secrets_scrubbed: 0,
+    errors: [],
+  };
+
+  if (!dryRun && !acquireLock(lockPath)) {
+    out.errors.push("Another ingest-watch instance is already running.");
+    return out;
+  }
+
+  try {
+    const store = readCursors(cursorPath);
+    if (!store.imported_archives) store.imported_archives = {};
+
+    for (const dropFolder of dropFolders) {
+      if (!existsSync(dropFolder)) continue;
+      let entries;
+      try { entries = readdirSync(dropFolder, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        if (ent.isDirectory()) continue; // implicitly ignores imported/ subfolder
+        if (!ent.isFile()) continue;
+        const ext = extname(ent.name).toLowerCase();
+        if (!DROP_ARCHIVE_EXTENSIONS.has(ext)) continue;
+        const filePath = join(dropFolder, ent.name);
+        out.archives_scanned++;
+        try {
+          const sha = await hashFileSha256(filePath);
+          if (store.imported_archives[sha]) {
+            out.archives_skipped++;
+            if (!dryRun) {
+              try {
+                const priorDest = store.imported_archives[sha]!.moved_to;
+                const destSub: "imported" | "quarantined" = priorDest && basename(dirname(priorDest)) === "quarantined" ? "quarantined" : "imported";
+                moveToArchiveSubdir(filePath, dropFolder, destSub);
+              } catch { /* ignore move error on already-processed copy */ }
+            }
+            continue;
+          }
+          if (dryRun) {
+            out.archives_ingested++;
+            continue;
+          }
+          const report = await engine.ingest(filePath, "auto");
+          const destSub: "imported" | "quarantined" = report.ingested.length === 0 && report.quarantined > 0
+            ? "quarantined"
+            : "imported";
+          const movedTo = moveToArchiveSubdir(filePath, dropFolder, destSub);
+          store.imported_archives[sha] = {
+            path: filePath,
+            moved_to: movedTo,
+            sha256: sha,
+            provider: report.provider,
+            ingested: report.ingested.length,
+            skipped_duplicates: report.skipped_duplicates,
+            quarantined: report.quarantined,
+            imported_at: new Date().toISOString(),
+          };
+          writeCursors(cursorPath, store);
+          out.archives_ingested++;
+          out.archives_quarantined += report.quarantined;
+          out.turns_ingested += report.ingested.length;
+          out.skipped_duplicates += report.skipped_duplicates;
+          out.secrets_scrubbed += report.secrets_scrubbed;
+          if (report.quarantined > 0) {
+            appendWatchLog(stateDir, `QUARANTINE archive=${filePath} count=${report.quarantined} reasons=${JSON.stringify(report.quarantine_reasons)}`);
+          }
+        } catch (err) {
+          const msg = `drop-folder ${filePath}: ${err instanceof Error ? err.message : String(err)}`;
+          out.errors.push(msg);
+          if (!dryRun) appendWatchLog(stateDir, `ERROR ${msg}`);
+        }
+      }
+    }
+  } finally {
+    if (!dryRun) releaseLock(lockPath);
+  }
+
+  return out;
 }
 
 export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {}): WatchReport {

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { exportArchive, restoreArchive } from "./archive.js";
 import { resolveCortexConfig, settingsPath } from "./config.js";
 import { CortexEngine } from "./engine.js";
@@ -14,17 +13,38 @@ import {
   defaultStateDir,
   deriveProjectSlug,
   GeminiCliAdapter,
+  normalizeSlug,
   readCursors,
   runIngestWatch,
+  sweepImportDropFolders,
   writeCursors,
   type WatchSourceFilter,
 } from "./ingest/adapters/index.js";
+import type { ExportProvider } from "./ingest/unpacker.js";
 import { runAudit } from "./ingest/audit.js";
+import { runGoldenEval } from "./ingest/eval-golden.js";
 import { syncCortexCloud } from "./sync/cloud.js";
 import { generateDigests } from "./ingest/digest.js";
+import {
+  downloadPinnedModel,
+  GRANITE_MODEL_ID,
+  JOB_NAMES,
+  JobRunner,
+  PINNED_MODELS,
+  type JobName,
+} from "./jobs/index.js";
 import { runStdioMcpServer } from "./mcp/server.js";
 import { runStdioIpcServer } from "./ipc/server.js";
+import { homedir } from "node:os";
 import { createSqliteSnapshot, rebuildCortexDatabase } from "./snapshot.js";
+import {
+  applyGuardedReorg,
+  createReorgSnapshot,
+  renderReorgProposalsMarkdown,
+  runDeterministicChecks,
+  scanInboxImportsSemantic,
+  type ReorgPlan,
+} from "./vault/reorg.js";
 import type { SessionTurnInput } from "./types.js";
 
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
@@ -169,6 +189,113 @@ function runFolderCommand(cmd: string | undefined, args: string[]): boolean {
 
 async function main(): Promise<void> {
   const [cmd, ...args] = process.argv.slice(2);
+  if (cmd === "eval-golden") {
+    let filePath = "golden-eval.json";
+    let modelId: string | undefined;
+    let modelsDir: string | undefined;
+    let mock = false;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--file" && args[i + 1]) filePath = args[++i]!;
+      else if (args[i] === "--model" && args[i + 1]) modelId = args[++i]!;
+      else if (args[i] === "--models-dir" && args[i + 1]) modelsDir = args[++i]!;
+      else if (args[i] === "--mock") mock = true;
+    }
+    const report = await runGoldenEval(filePath, { modelId, modelsDir, mock });
+    print(report);
+    return;
+  }
+  if (cmd === "vault-audit") {
+    let vaultDir: string | undefined;
+    let snapshotPath: string | undefined;
+    let proposalsPath: string | undefined;
+    let allowOnnx = false;
+    let modelsDir: string | undefined;
+    const extraLegacyDirs: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--vault" && args[i + 1]) vaultDir = args[++i]!;
+      else if (args[i] === "--snapshot" && args[i + 1]) snapshotPath = args[++i]!;
+      else if (args[i] === "--proposals" && args[i + 1]) proposalsPath = args[++i]!;
+      else if (args[i] === "--models-dir" && args[i + 1]) modelsDir = args[++i]!;
+      else if (args[i] === "--extra-legacy" && args[i + 1]) {
+        for (const part of args[++i]!.split(",")) {
+          const trimmed = part.trim();
+          if (trimmed) extraLegacyDirs.push(trimmed);
+        }
+      }
+      else if (args[i] === "--onnx") allowOnnx = true;
+    }
+    if (!vaultDir) {
+      throw new Error("Usage: cortex vault-audit --vault <dir> [--snapshot <out.json>] [--proposals <out.md>] [--extra-legacy <name>] [--onnx]");
+    }
+    const snapshot = snapshotPath ? createReorgSnapshot(vaultDir, snapshotPath) : undefined;
+    const checks = runDeterministicChecks(vaultDir, { extraLegacyDirs });
+    const semantic = await scanInboxImportsSemantic(vaultDir, { allowOnnx, modelsDir });
+    const full = {
+      generated_at: new Date().toISOString(),
+      vault_name: basename(vaultDir),
+      ...(snapshot
+        ? {
+            snapshot: {
+              schema_version: snapshot.schema_version,
+              created_at: snapshot.created_at,
+              vault_name: snapshot.vault_name,
+              file_count: snapshot.file_count,
+              markdown_count: snapshot.markdown_count,
+              total_wikilinks: snapshot.total_wikilinks,
+              out_path: snapshot.out_path,
+            },
+          }
+        : {}),
+      checks,
+      semantic,
+    };
+    if (proposalsPath) {
+      mkdirSync(dirname(proposalsPath), { recursive: true });
+      writeFileSync(proposalsPath, renderReorgProposalsMarkdown(full), "utf8");
+    }
+    print({
+      vault_name: full.vault_name,
+      generated_at: full.generated_at,
+      snapshot: full.snapshot ?? null,
+      proposals_path: proposalsPath ?? null,
+      zones: checks.zoneAudit,
+      links: {
+        total_links: checks.linkIntegrity.total_links,
+        broken_count: checks.linkIntegrity.broken_count,
+        duplicate_group_count: checks.linkIntegrity.duplicate_group_count,
+        duplicate_file_count: checks.linkIntegrity.duplicate_file_count,
+      },
+      privacy: {
+        files_scanned: checks.privacyScan.files_scanned,
+        findings_count: checks.privacyScan.findings_count,
+      },
+      semantic: {
+        scanned_count: semantic.scanned_count,
+        skipped_system_readmes: semantic.skipped_system_readmes,
+        skipped_dropzone_imported: semantic.skipped_dropzone_imported,
+        proposals_count: semantic.proposals.length,
+      },
+    });
+    return;
+  }
+  if (cmd === "reorg-guard") {
+    let vaultDir: string | undefined;
+    let planPath: string | undefined;
+    let apply = false;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--vault" && args[i + 1]) vaultDir = args[++i]!;
+      else if (args[i] === "--plan" && args[i + 1]) planPath = args[++i]!;
+      else if (args[i] === "--apply") apply = true;
+    }
+    if (!vaultDir || !planPath) {
+      throw new Error("Usage: cortex reorg-guard --vault <dir> --plan <plan.json> [--apply]");
+    }
+    const plan = JSON.parse(readFileSync(planPath, "utf8").replace(/^\uFEFF/, "")) as ReorgPlan;
+    const result = applyGuardedReorg(vaultDir, plan, { apply });
+    print(result);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   if (runFolderCommand(cmd, args)) return;
   const engine = new CortexEngine();
 
@@ -221,14 +348,20 @@ async function main(): Promise<void> {
 
     if (cmd === "ingest") {
       const [platform, archivePath, projectSlug] = args;
-      if (!platform || !archivePath || !["chatgpt", "claude", "gemini"].includes(platform)) {
-        throw new Error("Usage: cortex ingest <chatgpt|claude|gemini> <archivePath> [projectSlug]");
+      const supported: ExportProvider[] = ["auto", "chatgpt", "claude", "gemini", "grok", "deepseek", "perplexity", "takeout-html", "markdown"];
+      if (!platform || !archivePath || !supported.includes(platform as ExportProvider)) {
+        throw new Error(`Usage: cortex ingest <${supported.join("|")}> <archivePath> [projectSlug]`);
       }
-      const report = await engine.ingest(archivePath, platform as "chatgpt" | "claude" | "gemini", projectSlug ?? null);
+      const safeProjectSlug = projectSlug ? normalizeSlug(projectSlug) : null;
+      const report = await engine.ingest(archivePath, platform as ExportProvider, safeProjectSlug);
       console.log(JSON.stringify({
         platform: report.platform,
+        provider: report.provider,
         archive_type: report.archive_type,
         ingested: report.ingested.length,
+        skipped_duplicates: report.skipped_duplicates,
+        quarantined: report.quarantined,
+        quarantine_reasons: report.quarantine_reasons,
         secrets_scrubbed: report.secrets_scrubbed,
         by_role: report.by_role,
       }, null, 2));
@@ -393,6 +526,17 @@ async function main(): Promise<void> {
         }
       }
       const report = runIngestWatch(engine, { source, dryRun, stateDir });
+      if (!report.lock_busy) {
+        const dropReport = await sweepImportDropFolders(engine, { dryRun, stateDir });
+        report.archives_scanned = dropReport.archives_scanned;
+        report.archives_ingested = dropReport.archives_ingested;
+        report.archives_skipped = dropReport.archives_skipped;
+        report.archives_quarantined = dropReport.archives_quarantined;
+        report.turns_ingested += dropReport.turns_ingested;
+        report.skipped_duplicates += dropReport.skipped_duplicates;
+        report.secrets_scrubbed += dropReport.secrets_scrubbed;
+        report.errors.push(...dropReport.errors);
+      }
       print(report);
       if ((report.lock_busy && !allowBusy) || (!report.lock_busy && report.errors.length > 0)) {
         process.exitCode = 1;
@@ -422,16 +566,19 @@ async function main(): Promise<void> {
       let handoffsDir: string | undefined;
       let workspaceRoot: string | undefined;
       let vaultDir: string | undefined;
+      let stateDir: string | undefined;
       for (let i = 0; i < args.length; i++) {
         if (args[i] === "--out" && args[i + 1]) outDir = args[++i];
         else if (args[i] === "--handoffs-dir" && args[i + 1]) handoffsDir = args[++i];
         else if (args[i] === "--root" && args[i + 1]) workspaceRoot = args[++i];
         else if (args[i] === "--vault" && args[i + 1]) vaultDir = args[++i];
+        else if (args[i] === "--state-dir" && args[i + 1]) stateDir = args[++i];
       }
       const result = generateDigests(engine.index, outDir, {
         handoffsDir,
         workspaceRoot,
         vaultDir: vaultDir ?? engine.config.vaultDir,
+        stateDir,
       });
       print(result);
       return;
@@ -482,7 +629,65 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud, maintain, handoff, workspace-index`);
+    if (cmd === "jobs") {
+      const action = args[0] ?? "status";
+      let jobName: string | undefined;
+      let modelId: string | undefined;
+      let modelsDir: string | undefined;
+      let configPath: string | undefined;
+      let stateDir: string | undefined;
+      let limit: number | undefined;
+      let mock = false;
+      let force = false;
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === "--job" && args[i + 1]) jobName = args[++i]!;
+        else if (args[i] === "--model" && args[i + 1]) modelId = args[++i]!;
+        else if (args[i] === "--models-dir" && args[i + 1]) modelsDir = args[++i]!;
+        else if (args[i] === "--config" && args[i + 1]) configPath = args[++i]!;
+        else if (args[i] === "--state-dir" && args[i + 1]) stateDir = args[++i]!;
+        else if (args[i] === "--limit" && args[i + 1]) {
+          const parsed = Number(args[++i]!);
+          if (!Number.isFinite(parsed) || parsed <= 0) {
+            throw new Error(`Invalid --limit value: must be a positive number`);
+          }
+          limit = Math.trunc(parsed);
+        }
+        else if (args[i] === "--mock") mock = true;
+        else if (args[i] === "--force") force = true;
+      }
+      const runner = new JobRunner(engine, { configPath });
+      if (action === "status") {
+        print(runner.getStatus(modelsDir));
+        return;
+      }
+      if (action === "run") {
+        const target = jobName ?? "";
+        if (!(JOB_NAMES as readonly string[]).includes(target)) {
+          throw new Error(`Usage: cortex jobs run --job <${JOB_NAMES.join("|")}> [--limit <n>] [--models-dir <dir>] [--config <path>] [--mock]`);
+        }
+        const res = await runner.runJob(target as JobName, { limit, mock, modelsDir, stateDir });
+        print(res);
+        if (res.status === "error") process.exitCode = 1;
+        return;
+      }
+      if (action === "download-models") {
+        const targets = modelId
+          ? [modelId]
+          : [GRANITE_MODEL_ID];
+        const results = [];
+        for (const m of targets) {
+          if (!PINNED_MODELS[m]) {
+            throw new Error(`Unknown model "${m}". Supported: ${Object.keys(PINNED_MODELS).join(", ")}`);
+          }
+          results.push(await downloadPinnedModel(m, { modelsDir, force }));
+        }
+        print({ downloaded: results });
+        return;
+      }
+      throw new Error(`Unknown jobs action: "${action}". Expected: status|run|download-models`);
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard`);
   } finally {
     engine.close();
   }

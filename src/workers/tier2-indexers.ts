@@ -5,38 +5,78 @@ import type { Engram } from "../types.js";
 export type NodeLifecycleState = "settled" | "organizing" | "orphan";
 
 export interface ParsedMarkdownNote {
-  frontmatter: Record<string, string | string[]>;
+  frontmatter: Record<string, string | string[] | boolean>;
   body: string;
   wikilinks: string[];
   tags: string[];
+  isSystemReadme: boolean;
+  isIndexExcluded: boolean;
+}
+
+const FM_BLOCK_RE = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const FM_SYSTEM_README_TRUE_RE = /^system_readme\s*:\s*(?:"true"|'true'|true)(?:\s+#.*)?\s*$/im;
+const FM_INDEX_FALSE_RE = /^index\s*:\s*(?:"false"|'false'|false)(?:\s+#.*)?\s*$/im;
+
+function stripInlineYamlComment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const q = trimmed[0]!;
+    const end = trimmed.indexOf(q, 1);
+    if (end !== -1) return trimmed.slice(0, end + 1);
+  }
+  return trimmed.replace(/\s+#.*$/, "").trim();
+}
+
+/** Fast deterministic check for YAML frontmatter marking a file `system_readme: true` or `index: false`. */
+export function hasSystemReadmeFrontmatter(markdown: string | null | undefined): boolean {
+  if (!markdown) return false;
+  const fmMatch = markdown.match(FM_BLOCK_RE);
+  if (!fmMatch || !fmMatch[1]) return false;
+  return FM_SYSTEM_README_TRUE_RE.test(fmMatch[1]) || FM_INDEX_FALSE_RE.test(fmMatch[1]);
 }
 
 /** Tier 2: Deterministic YAML frontmatter & [[wikilink]] parser (zero dependencies, zero AI). */
 export class FrontmatterParser {
   parse(markdown: string): ParsedMarkdownNote {
-    const frontmatter: Record<string, string | string[]> = {};
+    const frontmatter: Record<string, string | string[] | boolean> = {};
     let body = markdown;
 
-    const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+    const fmMatch = markdown.match(FM_BLOCK_RE);
     if (fmMatch) {
       body = markdown.slice(fmMatch[0].length);
       for (const line of fmMatch[1].split(/\r?\n/)) {
         const idx = line.indexOf(":");
         if (idx === -1) continue;
         const key = line.slice(0, idx).trim();
-        const val = line.slice(idx + 1).trim();
+        const rawVal = line.slice(idx + 1).trim();
         if (!key) continue;
-        if (val.startsWith("[") && val.endsWith("]")) {
-          frontmatter[key] = val
-            .slice(1, -1)
-            .split(",")
-            .map((s) => s.trim().replace(/^["']|["']$/g, ""))
-            .filter(Boolean);
+        if (rawVal.startsWith("[")) {
+          const closeIdx = rawVal.lastIndexOf("]");
+          if (closeIdx !== -1) {
+            frontmatter[key] = rawVal
+              .slice(1, closeIdx)
+              .split(",")
+              .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+              .filter(Boolean);
+            continue;
+          }
+        }
+        const val = stripInlineYamlComment(rawVal);
+        const unquoted = val.replace(/^["']|["']$/g, "");
+        if (
+          (key === "system_readme" || key === "index") &&
+          (unquoted.toLowerCase() === "true" || unquoted.toLowerCase() === "false")
+        ) {
+          frontmatter[key] = unquoted.toLowerCase() === "true";
         } else {
-          frontmatter[key] = val.replace(/^["']|["']$/g, "");
+          frontmatter[key] = unquoted;
         }
       }
     }
+
+    const isSystemReadme = frontmatter.system_readme === true;
+    const isIndexExcluded = frontmatter.index === false || isSystemReadme;
 
     const wikilinks = [...new Set(
       Array.from(body.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g), (m) => m[1].trim()).filter(Boolean),
@@ -50,12 +90,17 @@ export class FrontmatterParser {
       : typeof frontmatter.tags === "string" && frontmatter.tags
         ? [frontmatter.tags.toLowerCase()]
         : [];
+    const sysTags: string[] = [];
+    if (isSystemReadme) sysTags.push("system:readme");
+    if (frontmatter.index === false) sysTags.push("index:false");
 
     return {
       frontmatter,
       body: body.trim(),
       wikilinks,
-      tags: [...new Set([...fmTags, ...inlineTags])],
+      tags: [...new Set([...fmTags, ...inlineTags, ...sysTags])],
+      isSystemReadme,
+      isIndexExcluded,
     };
   }
 }

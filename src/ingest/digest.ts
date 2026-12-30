@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { packHandoffs } from "../handoff.js";
 import type { CortexIndex } from "../index/sqlite.js";
+import { writeSelfLearningState } from "../jobs/meta-loop.js";
 import { writeWorkspaceIndex } from "../workspace-index.js";
 import { defaultAiSessionsDir } from "./adapters/index.js";
 
@@ -9,6 +10,7 @@ export interface DigestOptions {
   handoffsDir?: string;
   workspaceRoot?: string;
   vaultDir?: string | null;
+  stateDir?: string;
 }
 
 export interface DigestResult {
@@ -119,6 +121,17 @@ export function generateDigests(index: CortexIndex, outDir?: string, options?: D
     vaultDir: options?.vaultDir ?? null,
   });
   files.push({ name: "workspace-index.md", path: wsIdx.md_path, bytes: wsIdx.md_bytes });
+
+  // 6. self-learning-state.json (<= 2 KB, 7-day shadow-log mode, non-fatal if stateDir unavailable)
+  try {
+    const resolvedStateDir = options?.stateDir ?? (outDir ? join(targetDir, "..", "state") : join(defaultAiSessionsDir(), "state"));
+    const metaState = writeSelfLearningState(index, {
+      stateDir: resolvedStateDir,
+    });
+    files.push({ name: "self-learning-state.json", path: metaState.path, bytes: metaState.bytes });
+  } catch {
+    // Non-fatal: digest completes even if stateDir is read-only
+  }
 
   return { out_dir: targetDir, files };
 }

@@ -33,6 +33,21 @@ const SECRET_RULES: SecretRule[] = [
     prefixLen: 8,
   },
   {
+    type: "GITHUB_FINE_GRAINED_PAT",
+    pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+    prefixLen: 11,
+  },
+  {
+    type: "STRIPE_KEY",
+    pattern: /\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+    prefixLen: 8,
+  },
+  {
+    type: "SLACK_TOKEN",
+    pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    prefixLen: 8,
+  },
+  {
     type: "AWS_ACCESS_KEY",
     pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
     prefixLen: 8,

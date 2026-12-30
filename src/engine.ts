@@ -14,7 +14,7 @@ import { makeProposalId } from "./ledger/ulid.js";
 import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult } from "./ledger/store.js";
 import { CortexIndex } from "./index/sqlite.js";
 import { scrubSecrets } from "./ingest/scrubber.js";
-import { ingestOfficialExport, type IngestReport } from "./ingest/unpacker.js";
+import { ingestOfficialExport, type ExportProvider, type IngestReport } from "./ingest/unpacker.js";
 import { capOtherContent, isNoiseMessage, normalizeTags, shortSessionTag, sourceTag } from "./ingest/adapters/shared.js";
 import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
 import { buildAndSaveFolio, type BuildFolioInput } from "./folio/folio.js";
@@ -87,13 +87,14 @@ export class CortexEngine {
 
   async ingest(
     archivePath: string,
-    platform: "chatgpt" | "claude" | "gemini",
+    platform: ExportProvider = "auto",
     projectSlug: string | null = null,
   ): Promise<IngestReport> {
     assertNotMoved(this.config.homeDir);
     return ingestOfficialExport(archivePath, platform, this.ledger, {
       project_slug: projectSlug,
-      onEngram: (eng) => this.index.indexEngram(eng),
+      cortexHome: this.config.homeDir,
+      index: this.index,
     });
   }
 
