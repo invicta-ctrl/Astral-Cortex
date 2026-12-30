@@ -23,8 +23,10 @@ import {
   computeMurrayWeight,
   computeNodeFlowMap,
   computeTractId,
+  resolveSpaceAndSubproject,
 } from "../brain-meta/index.js";
 import type { PriorCandidateMeta, ProvenanceRecord, ShingleRow } from "../ingest/provenance.js";
+import { deriveDisplayTitleForEngram, isRawSessionOrHashTitle } from "../ingest/titles.js";
 import { alike, initLearning, strengthen, topicsOf, usedWith, type TopicGroup } from "./learning.js";
 import {
   cosineInt8,
@@ -151,6 +153,9 @@ export interface SearchQuery {
 export interface SearchHit {
   engram_id: string;
   title: string;
+  display_title?: string;
+  space_name?: string;
+  subproject?: string | null;
   snippet: string;
   author_role: AuthorRole;
   shelf: Shelf;
@@ -262,8 +267,8 @@ export class CortexIndex {
         engram_id, created_at, author_role, shelf, source_platform, source_app,
         source_conversation_id, idempotency_key, title, content, redacted, private,
         pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash,
-        is_system_readme
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        is_system_readme, display_title, space_name, subproject
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(engram_id) DO UPDATE SET
         title = excluded.title,
         content = excluded.content,
@@ -272,7 +277,10 @@ export class CortexIndex {
         shelf = excluded.shelf,
         tags_json = excluded.tags_json,
         project_slug = excluded.project_slug,
-        is_system_readme = excluded.is_system_readme
+        is_system_readme = excluded.is_system_readme,
+        display_title = COALESCE(excluded.display_title, engrams.display_title),
+        space_name = COALESCE(excluded.space_name, engrams.space_name),
+        subproject = excluded.subproject
     `);
     this.stmtDelFts = this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?");
     this.stmtDelFtsHuman = this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?");
@@ -388,7 +396,10 @@ export class CortexIndex {
         version_of TEXT,
         payload_hash TEXT NOT NULL,
         envelope_hash TEXT NOT NULL,
-        is_system_readme INTEGER NOT NULL DEFAULT 0
+        is_system_readme INTEGER NOT NULL DEFAULT 0,
+        display_title TEXT,
+        space_name TEXT,
+        subproject TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_engrams_created_at ON engrams(created_at);
@@ -635,8 +646,18 @@ export class CortexIndex {
         }
       }
     }
+    if (!names.has("display_title")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN display_title TEXT;");
+    }
+    if (!names.has("space_name")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN space_name TEXT;");
+    }
+    if (!names.has("subproject")) {
+      this.db.exec("ALTER TABLE engrams ADD COLUMN subproject TEXT;");
+    }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_shelf ON engrams(shelf, private, redacted);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_sys_readme ON engrams(is_system_readme);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_engrams_space_name ON engrams(space_name);");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_engrams_idempotency ON engrams(idempotency_key) WHERE idempotency_key IS NOT NULL;");
 
     const pCols = this.db.prepare("PRAGMA table_info(proposals)").all() as Array<Record<string, unknown>>;
@@ -701,9 +722,27 @@ export class CortexIndex {
         });
       }
 
+      const savedDisplayRows = this.db
+        .prepare("SELECT engram_id, display_title, space_name, subproject FROM engrams WHERE display_title IS NOT NULL OR space_name IS NOT NULL")
+        .all() as Array<Record<string, unknown>>;
+      const preservedDisplay = savedDisplayRows
+        .filter((r) => incomingVisibleIds.has(String(r.engram_id)))
+        .map((r) => ({
+          engram_id: String(r.engram_id),
+          display_title: r.display_title ? String(r.display_title) : null,
+          space_name: r.space_name ? String(r.space_name) : null,
+          subproject: r.subproject ? String(r.subproject) : null,
+        }));
+
       this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM fts_human; DELETE FROM fts_ai; DELETE FROM fts_human_delta; DELETE FROM engram_provenance; DELETE FROM engram_shingles; DELETE FROM synapses;");
       for (const e of engrams) this.indexEngram(e);
       for (const prov of preservedProvenance) this.upsertProvenance(prov);
+      if (preservedDisplay.length > 0) {
+        const updDisp = this.db.prepare("UPDATE engrams SET display_title = COALESCE(?, display_title), space_name = COALESCE(?, space_name), subproject = COALESCE(?, subproject) WHERE engram_id = ?");
+        for (const d of preservedDisplay) {
+          updDisp.run(d.display_title, d.space_name, d.subproject, d.engram_id);
+        }
+      }
       this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
       this.db.exec("DELETE FROM engram_vectors WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 AND lower(tags_json) NOT LIKE '%\"layer:tool\"%');");
       this.db.exec("DELETE FROM sync_meta WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
@@ -738,6 +777,21 @@ export class CortexIndex {
     const trimmedTags = engram.tags.map((t) => t.trim()).filter(Boolean);
     const trimmedSourceApp = typeof engram.source_app === "string" ? engram.source_app.trim() : (engram.source_app ?? null);
     const isSystemReadme = hasSystemReadmeTag(trimmedTags) || hasSystemReadmeFrontmatter(content);
+    const displayTitle = deriveDisplayTitleForEngram({
+      title: engram.title,
+      content,
+      source_app: trimmedSourceApp,
+      source_platform: engram.source_platform,
+      source_conversation_id: engram.source_conversation_id,
+      created_at: engram.created_at,
+    });
+    const { space_name: spaceName, subproject } = resolveSpaceAndSubproject({
+      project_slug: engram.project_slug,
+      title: displayTitle,
+      content,
+      tags: trimmedTags,
+      shelf: engram.shelf ?? "kept",
+    });
     this.stmtUpsertEngram.run(
       engram.engram_id,
       engram.created_at,
@@ -759,6 +813,9 @@ export class CortexIndex {
       engram.crypto.payload_hash,
       engram.crypto.envelope_hash,
       isSystemReadme ? 1 : 0,
+      displayTitle,
+      spaceName,
+      subproject,
     );
 
     // Keep FTS5 and vector/sync_meta caches strictly free of redacted, private, layer:tool, or system_readme payloads.
@@ -1347,7 +1404,10 @@ export class CortexIndex {
       return cached.hits.map((h) => ({ ...h }));
     }
 
-    const limit = q.limit ?? 20;
+    const rawLimit = q.limit;
+    const limit = rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(Math.trunc(rawLimit), 500)
+      : 20;
     const safeQuery = q.query
       .replace(/["*^():]/g, " ")
       .trim()
@@ -1444,6 +1504,9 @@ export class CortexIndex {
       SELECT
         e.engram_id,
         e.title,
+        e.display_title,
+        e.space_name,
+        e.subproject,
         COALESCE(substr(e.content, 1, ${snippetLen}), '') AS snippet,
         e.author_role,
         e.shelf,
@@ -1476,6 +1539,9 @@ export class CortexIndex {
     const rawHits = rows.map((r) => ({
       engram_id: String(r.engram_id),
       title: String(r.title),
+      display_title: r.display_title ? String(r.display_title) : String(r.title),
+      space_name: r.space_name ? String(r.space_name) : "Unsorted",
+      subproject: r.subproject ? String(r.subproject) : null,
       snippet: String(r.snippet),
       author_role: r.author_role as AuthorRole,
       shelf: (r.shelf as Shelf) ?? "kept",
@@ -2382,7 +2448,7 @@ export class CortexIndex {
     const params: Array<string | number> = shelf === "all" ? [limit] : [shelf, limit];
     const rows = this.db
       .prepare(`
-        SELECT engram_id, title, author_role, created_at, project_slug, tags_json
+        SELECT engram_id, title, display_title, space_name, subproject, author_role, created_at, project_slug, tags_json
         FROM engrams
         WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 ${shelfClause}
         ORDER BY created_at ASC
@@ -2418,6 +2484,9 @@ export class CortexIndex {
       return {
         engram_id: id,
         title: String(r.title),
+        display_title: r.display_title ? String(r.display_title) : String(r.title),
+        space_name: r.space_name ? String(r.space_name) : "Unsorted",
+        subproject: r.subproject ? String(r.subproject) : null,
         author_role: r.author_role as AuthorRole,
         created_at: String(r.created_at),
         project_slug: r.project_slug ? String(r.project_slug) : null,
@@ -2451,6 +2520,195 @@ export class CortexIndex {
       edges,
       total_nodes: totalNodes,
       truncated: totalNodes > nodes.length,
+    };
+  }
+
+  // --- Display Titles & Canonical Space Rollup ---
+  getExistingSessionTitle(sessionId: string): string | null {
+    const row = this.db
+      .prepare(`
+        SELECT display_title, title
+        FROM engrams
+        WHERE source_conversation_id = ? AND private = 0 AND redacted = 0
+        ORDER BY created_at ASC, engram_id ASC
+        LIMIT 1
+      `)
+      .get(sessionId) as { display_title?: string | null; title?: string } | undefined;
+    if (!row) return null;
+    if (row.display_title && !isRawSessionOrHashTitle(row.display_title)) return String(row.display_title);
+    if (row.title && !isRawSessionOrHashTitle(row.title)) return String(row.title);
+    return null;
+  }
+
+  listAllEngramsForTitleBackfill(): Array<{
+    engram_id: string;
+    author_role: AuthorRole;
+    shelf: Shelf;
+    source_platform: string;
+    source_app: string | null;
+    source_conversation_id: string | null;
+    created_at: string;
+    project_slug: string | null;
+    title: string;
+    content: string | null;
+    tags: string[];
+    display_title: string | null;
+    space_name: string | null;
+    subproject: string | null;
+  }> {
+    const rows = this.db
+      .prepare(`
+        SELECT
+          engram_id, author_role, shelf, source_platform, source_app,
+          source_conversation_id, created_at, project_slug, title, content,
+          tags_json, display_title, space_name, subproject
+        FROM engrams
+        WHERE private = 0 AND redacted = 0
+        ORDER BY created_at ASC, engram_id ASC
+      `)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      author_role: r.author_role as AuthorRole,
+      shelf: (r.shelf as Shelf) ?? "kept",
+      source_platform: String(r.source_platform),
+      source_app: r.source_app ? String(r.source_app) : null,
+      source_conversation_id: r.source_conversation_id ? String(r.source_conversation_id) : null,
+      created_at: String(r.created_at),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      title: String(r.title),
+      content: r.content !== null ? String(r.content) : null,
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+      display_title: r.display_title ? String(r.display_title) : null,
+      space_name: r.space_name ? String(r.space_name) : null,
+      subproject: r.subproject ? String(r.subproject) : null,
+    }));
+  }
+
+  batchUpdateDisplayMeta(
+    updates: ReadonlyArray<{ engram_id: string; display_title: string; space_name: string; subproject: string | null }>,
+  ): number {
+    if (updates.length === 0) return 0;
+    const stmt = this.db.prepare("UPDATE engrams SET display_title = ?, space_name = ?, subproject = ? WHERE engram_id = ?");
+    this.withTransaction(() => {
+      for (const u of updates) {
+        stmt.run(u.display_title, u.space_name, u.subproject, u.engram_id);
+      }
+    });
+    this.invalidateCaches();
+    return updates.length;
+  }
+
+  getGraphNodesPage(options?: {
+    limit?: number;
+    offset?: number;
+    shelf?: ShelfFilter;
+    scope?: SearchScope;
+    space_name?: string;
+  }): {
+    total: number;
+    offset: number;
+    limit: number;
+    has_more: boolean;
+    nodes: Array<Record<string, unknown>>;
+  } {
+    const rawLimit = options?.limit;
+    const limit = rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(Math.trunc(rawLimit), 500)
+      : 50;
+    const rawOffset = options?.offset;
+    const offset = rawOffset !== undefined && Number.isFinite(rawOffset) && rawOffset >= 0
+      ? Math.trunc(rawOffset)
+      : 0;
+    const shelf: ShelfFilter = options?.shelf ?? "kept";
+    const scope: SearchScope = options?.scope ?? "all";
+    const conds = ["e.private = 0", "e.redacted = 0", "e.is_system_readme = 0"];
+    const params: Array<string | number> = [];
+
+    if (shelf !== "all") {
+      conds.push("e.shelf = ?");
+      params.push(shelf);
+    }
+    if (scope === "personal") {
+      conds.push("e.shelf = 'kept'");
+      conds.push("e.author_role = 'self'");
+      conds.push(EXCLUDE_SYS_README_TAGS_SQL("e"));
+      conds.push(PERSONAL_SCOPE_EXCLUDE_SQL("e"));
+      conds.push("(p.engram_id IS NULL OR p.origin IN ('origin:own', 'origin:own-reused') OR (p.human_delta IS NOT NULL AND trim(p.human_delta) != ''))");
+      conds.push("(p.engram_id IS NOT NULL OR (lower(e.tags_json) NOT LIKE '%\"origin:ai-drafted-pasted\"%' AND lower(e.tags_json) NOT LIKE '%\"origin:external-pasted\"%'))");
+    } else if (scope === "ai-ops") {
+      conds.push(AI_OPS_MATCH_SQL("e"));
+    }
+    if (options?.space_name) {
+      conds.push("e.space_name = ?");
+      params.push(options.space_name);
+    }
+
+    const where = conds.join(" AND ");
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM engrams e LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id WHERE ${where}`)
+      .get(...params) as { c?: number } | undefined;
+    const total = Number(countRow?.c ?? 0);
+
+    const rows = this.db
+      .prepare(`
+        SELECT
+          e.engram_id, e.title, e.display_title, e.space_name, e.subproject,
+          e.author_role, e.shelf, e.created_at, e.project_slug, e.tags_json,
+          p.origin
+        FROM engrams e
+        LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+        WHERE ${where}
+        ORDER BY e.created_at DESC, e.engram_id DESC
+        LIMIT ? OFFSET ?
+      `)
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    const idSet = new Set(rows.map((r) => String(r.engram_id)));
+    const edgeRows = this.db
+      .prepare("SELECT source_id, target_id FROM synapses")
+      .all() as Array<{ source_id?: string; target_id?: string }>;
+    const flowMap = computeNodeFlowMap(
+      [...idSet],
+      edgeRows
+        .filter((e) => e.source_id && e.target_id && (idSet.has(e.source_id) || idSet.has(e.target_id)))
+        .map((e) => ({ source_id: String(e.source_id), target_id: String(e.target_id) })),
+    );
+    const nowMs = Date.now();
+
+    const nodes = rows.map((r) => {
+      const id = String(r.engram_id);
+      const tags = JSON.parse(String(r.tags_json ?? "[]")) as string[];
+      const displayTitle = r.display_title ? String(r.display_title) : String(r.title);
+      const placement = assignBrainPlacement(id, { tags, title: displayTitle });
+      const flow = flowMap.get(id) ?? 1;
+      return {
+        engram_id: id,
+        title: String(r.title),
+        display_title: displayTitle,
+        space_name: r.space_name ? String(r.space_name) : "Unsorted",
+        subproject: r.subproject ? String(r.subproject) : null,
+        author_role: r.author_role as AuthorRole,
+        shelf: (r.shelf as Shelf) ?? "kept",
+        created_at: String(r.created_at),
+        project_slug: r.project_slug ? String(r.project_slug) : null,
+        lobe: placement.lobe,
+        region: placement.region,
+        slot_index: placement.slot_index,
+        nerve: placement.nerve,
+        murray_flow: computeMurrayWeight(1.0, flow),
+        open_loop_bucket: classifyOpenLoopBucket(String(r.created_at), nowMs),
+        origin: r.origin ? String(r.origin) : null,
+        tags,
+      };
+    });
+
+    return {
+      total,
+      offset,
+      limit,
+      has_more: offset + nodes.length < total,
+      nodes,
     };
   }
 

@@ -24,6 +24,7 @@ import type { ExportProvider } from "./ingest/unpacker.js";
 import { runAudit } from "./ingest/audit.js";
 import { runGoldenEval } from "./ingest/eval-golden.js";
 import { backfillProvenance, tagSyntheticEngrams } from "./ingest/provenance.js";
+import { backfillTitlesAndSpaces } from "./ingest/titles.js";
 import { syncCortexCloud } from "./sync/cloud.js";
 import { generateDigests } from "./ingest/digest.js";
 import {
@@ -702,7 +703,14 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard, tag-synthetic, backfill-provenance`);
+    if (cmd === "backfill-titles") {
+      const apply = args.includes("--apply");
+      const report = backfillTitlesAndSpaces(engine, { apply });
+      print(report);
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard, tag-synthetic, backfill-provenance, backfill-titles`);
   } finally {
     engine.close();
   }

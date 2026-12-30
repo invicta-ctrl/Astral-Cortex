@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+export * from "./spaces.js";
+
 export const BRAIN_LOBES = [
   "frontal",
   "prefrontal",

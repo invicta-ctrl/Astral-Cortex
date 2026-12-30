@@ -124,6 +124,9 @@ export interface SpineSnapshotResponse {
 export interface GraphNode {
   engram_id: string;
   title: string;
+  display_title?: string;
+  space_name?: string;
+  subproject?: string | null;
   author_role: AuthorRole;
   created_at: string;
   project_slug: string | null;

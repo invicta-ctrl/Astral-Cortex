@@ -15,6 +15,7 @@ import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult
 import { CortexIndex } from "./index/sqlite.js";
 import { scrubSecrets } from "./ingest/scrubber.js";
 import { classifyAndStoreSingleProvenance } from "./ingest/provenance.js";
+import { deriveSessionTitle } from "./ingest/titles.js";
 import { ingestOfficialExport, type ExportProvider, type IngestReport } from "./ingest/unpacker.js";
 import { capOtherContent, isNoiseMessage, normalizeTags, shortSessionTag, sourceTag } from "./ingest/adapters/shared.js";
 import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
@@ -286,6 +287,9 @@ export class CortexEngine {
     const sorted = [...input.turns].sort((a, b) => a.turn_index - b.turn_index);
     const sessTag = shortSessionTag(input.session_id);
     const srcTag = sourceTag(input.source_app);
+    const sessionTitle =
+      this.index.getExistingSessionTitle(input.session_id) ??
+      deriveSessionTitle(sorted, input.source_app, sorted[0]?.occurred_at);
 
     this.ledger.withWriteLock(() => {
       this.index.withTransaction(() => {
@@ -336,6 +340,7 @@ export class CortexEngine {
             ...(turn.tags ?? []),
             srcTag,
             sessTag,
+            `turn:${turn.turn_index}`,
           ]);
 
           const eng = this.append({
@@ -345,7 +350,7 @@ export class CortexEngine {
             source_app: input.source_app,
             source_conversation_id: input.session_id,
             idempotency_key: idempKey,
-            title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
+            title: sessionTitle,
             content: normalizedContent,
             created_at: turn.occurred_at,
             project_slug: input.project_slug ?? null,

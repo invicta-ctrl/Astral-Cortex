@@ -348,6 +348,7 @@ export class McpPolicyService {
         ? {
             ...h,
             title: redactProperNames(h.title),
+            display_title: h.display_title ? redactProperNames(h.display_title) : h.display_title,
             snippet: redactProperNames(h.snippet),
             human_delta: h.human_delta ? redactProperNames(h.human_delta) : h.human_delta,
           }
@@ -358,6 +359,9 @@ export class McpPolicyService {
       const compactHits = hits.map((h) => ({
         engram_id: h.engram_id,
         title: h.title,
+        display_title: h.display_title ?? h.title,
+        space_name: h.space_name ?? "Unsorted",
+        subproject: h.subproject ?? null,
         snippet: h.snippet.slice(0, 160),
         author_role: h.author_role,
         shelf: h.shelf,
@@ -389,6 +393,7 @@ export class McpPolicyService {
       const redactedRow: Record<string, unknown> = {
         ...row,
         title: typeof row.title === "string" ? redactProperNames(row.title) : row.title,
+        display_title: typeof row.display_title === "string" ? redactProperNames(row.display_title) : row.display_title,
         content: typeof row.content === "string" ? redactProperNames(row.content) : row.content,
       };
       return { ok: true, data: redactedRow };
@@ -482,7 +487,14 @@ export class McpPolicyService {
     if (denied) return denied;
     const rawSnap = this.index.getSpineSnapshot(limit, shelf);
     const snap = this.index.getRedactNamesOnRead()
-      ? { ...rawSnap, nodes: rawSnap.nodes.map((n) => ({ ...n, title: redactProperNames(n.title) })) }
+      ? {
+          ...rawSnap,
+          nodes: rawSnap.nodes.map((n) => ({
+            ...n,
+            title: redactProperNames(n.title),
+            display_title: n.display_title ? redactProperNames(n.display_title) : n.display_title,
+          })),
+        }
       : rawSnap;
     this.recordAllow(ctx, "cortex_spine_snapshot", snap.nodes.map((n) => n.engram_id));
     return { ok: true, data: snap };
@@ -661,6 +673,7 @@ export class McpPolicyService {
         ? {
             ...rawRow,
             title: typeof rawRow.title === "string" ? redactProperNames(rawRow.title) : rawRow.title,
+            display_title: typeof rawRow.display_title === "string" ? redactProperNames(rawRow.display_title) : rawRow.display_title,
             content: typeof rawRow.content === "string" ? redactProperNames(rawRow.content) : rawRow.content,
           }
         : rawRow;
@@ -697,7 +710,14 @@ export class McpPolicyService {
     if (uri === "cortex://graph/spine") {
       const rawSnap = this.index.getSpineSnapshot(200);
       const snap = this.index.getRedactNamesOnRead()
-        ? { ...rawSnap, nodes: rawSnap.nodes.map((n) => ({ ...n, title: redactProperNames(n.title) })) }
+        ? {
+            ...rawSnap,
+            nodes: rawSnap.nodes.map((n) => ({
+              ...n,
+              title: redactProperNames(n.title),
+              display_title: n.display_title ? redactProperNames(n.display_title) : n.display_title,
+            })),
+          }
         : rawSnap;
       this.recordAllow(ctx, uri, snap.nodes.map((n) => n.engram_id));
       return { ok: true, data: { mimeType: "application/json", text: JSON.stringify(snap, null, 2) } };

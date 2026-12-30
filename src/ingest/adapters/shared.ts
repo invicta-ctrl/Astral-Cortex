@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve, win32 } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeCwdToProject } from "../../brain-meta/spaces.js";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const BASE64_DATA_URI_RE = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/gi;
@@ -100,8 +101,7 @@ export function deriveProjectSlug(cwd?: string | null, projectsJsonPath?: string
       return entry.slug;
     }
   }
-  const base = win32.basename(cwd.replace(/[\\/]+$/, ""));
-  return normalizeSlug(base);
+  return normalizeCwdToProject(cwd);
 }
 
 export function shortSessionTag(sessionId: string): string {
