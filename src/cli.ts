@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { exportArchive, restoreArchive } from "./archive.js";
@@ -457,7 +457,32 @@ async function main(): Promise<void> {
       return;
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud, handoff, workspace-index`);
+    if (cmd === "maintain") {
+      const force = args.includes("--force");
+      const walPath = `${engine.config.dbPath}-wal`;
+      const dbBytes = existsSync(engine.config.dbPath) ? statSync(engine.config.dbPath).size : 0;
+      const walBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+      const threshold = 32 * 1024 * 1024;
+      const checkpoint = (force || walBytes >= threshold) ? engine.index.walCheckpoint("PASSIVE") : null;
+      const walBytesAfter = existsSync(walPath) ? statSync(walPath).size : 0;
+      const check = engine.index.quickCheck();
+      const pragmas = engine.index.getPragmaSnapshot();
+      const artifactsCount = engine.index.listArtifacts(undefined, 200).length;
+      print({
+        ok: check.ok,
+        quick_check: check,
+        db_bytes: dbBytes,
+        wal_bytes_before: walBytes,
+        wal_bytes_after: walBytesAfter,
+        checkpoint,
+        pragmas,
+        artifacts_count: artifactsCount,
+      });
+      if (!check.ok) process.exitCode = 1;
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, sync-cloud, maintain, handoff, workspace-index`);
   } finally {
     engine.close();
   }

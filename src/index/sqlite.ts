@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
   AuditEntry,
   AuthorRole,
@@ -70,10 +70,32 @@ export interface IndexState {
 
 /** Links the index suggests beside the ones in the records. */
 const MAX_LEARNED = 5;
+const SEARCH_CACHE_MAX = 128;
+const DIGEST_TOOL_LIMIT = 5000;
 
 export class CortexIndex {
   private readonly db: DatabaseSync;
   private embeddingProvider: EmbeddingProvider;
+  private txDepth = 0;
+  private writeVersion = 0;
+  private readonly searchCache = new Map<string, { version: number; hits: SearchHit[] }>();
+  private digestCache: { version: number; stats: DigestStats } | null = null;
+
+  // Cached hot prepared statements (initialized after schema setup)
+  private stmtHasIdemp!: StatementSync;
+  private stmtExistsEngram!: StatementSync;
+  private stmtUpsertEngram!: StatementSync;
+  private stmtDelFts!: StatementSync;
+  private stmtDelFtsHuman!: StatementSync;
+  private stmtDelFtsAi!: StatementSync;
+  private stmtInsFts!: StatementSync;
+  private stmtInsFtsHuman!: StatementSync;
+  private stmtInsFtsAi!: StatementSync;
+  private stmtInsSynapse!: StatementSync;
+  private stmtGetLatestSession!: StatementSync;
+  private stmtGetCitationMeta!: StatementSync;
+  private stmtListRecentSavedAll!: StatementSync;
+  private stmtListRecentSavedProj!: StatementSync;
 
   constructor(dbPath: string, embeddingProvider: EmbeddingProvider = new NullEmbeddingProvider()) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -82,13 +104,130 @@ export class CortexIndex {
     try {
       this.db.exec("PRAGMA busy_timeout = 5000;");
       this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA temp_store = MEMORY;");
+      this.db.exec("PRAGMA cache_size = -64000;");
+      this.db.exec("PRAGMA mmap_size = 268435456;");
+      this.db.exec("PRAGMA wal_autocheckpoint = 1000;");
       this.db.exec("PRAGMA foreign_keys = ON;");
       this.initSchema();
+      this.prepareHotStatements();
     } catch (err) {
       // Let go of a damaged file, or Windows will not allow it to be set aside.
       this.db.close();
       throw err;
     }
+  }
+
+  private invalidateCaches(): void {
+    this.writeVersion++;
+    this.searchCache.clear();
+    this.digestCache = null;
+  }
+
+  getCacheStats(): { write_version: number; search_cache_entries: number; digest_cached: boolean } {
+    return {
+      write_version: this.writeVersion,
+      search_cache_entries: this.searchCache.size,
+      digest_cached: this.digestCache !== null,
+    };
+  }
+
+  private prepareHotStatements(): void {
+    this.stmtHasIdemp = this.db.prepare("SELECT engram_id FROM engrams WHERE idempotency_key = ?");
+    this.stmtExistsEngram = this.db.prepare("SELECT 1 FROM engrams WHERE engram_id = ?");
+    this.stmtUpsertEngram = this.db.prepare(`
+      INSERT INTO engrams (
+        engram_id, created_at, author_role, shelf, source_platform, source_app,
+        source_conversation_id, idempotency_key, title, content, redacted, private,
+        pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(engram_id) DO UPDATE SET
+        title = excluded.title,
+        content = excluded.content,
+        redacted = excluded.redacted,
+        private = excluded.private,
+        shelf = excluded.shelf,
+        tags_json = excluded.tags_json,
+        project_slug = excluded.project_slug
+    `);
+    this.stmtDelFts = this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?");
+    this.stmtDelFtsHuman = this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?");
+    this.stmtDelFtsAi = this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?");
+    this.stmtInsFts = this.db.prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)");
+    this.stmtInsFtsHuman = this.db.prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)");
+    this.stmtInsFtsAi = this.db.prepare("INSERT INTO fts_ai (engram_id, title, content, tags) VALUES (?, ?, ?, ?)");
+    this.stmtInsSynapse = this.db.prepare("INSERT OR REPLACE INTO synapses (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)");
+    this.stmtGetLatestSession = this.db.prepare(`
+      SELECT engram_id
+      FROM engrams
+      WHERE source_conversation_id = ? AND private = 0 AND redacted = 0
+      ORDER BY created_at DESC
+      LIMIT 1
+    `);
+    this.stmtGetCitationMeta = this.db.prepare("SELECT engram_id, author_role, private, redacted FROM engrams WHERE engram_id = ?");
+    this.stmtListRecentSavedAll = this.db.prepare(`
+      SELECT engram_id, project_slug, author_role, created_at, COALESCE(substr(content, 1, 100), '') AS snippet
+      FROM engrams
+      WHERE private = 0 AND redacted = 0 AND shelf = 'saved' AND author_role != 'other' AND tags_json NOT LIKE '%"layer:tool"%'
+      ORDER BY created_at DESC
+      LIMIT ?
+    `);
+    this.stmtListRecentSavedProj = this.db.prepare(`
+      SELECT engram_id, project_slug, author_role, created_at, COALESCE(substr(content, 1, 100), '') AS snippet
+      FROM engrams
+      WHERE private = 0 AND redacted = 0 AND shelf = 'saved' AND author_role != 'other' AND tags_json NOT LIKE '%"layer:tool"%' AND project_slug = ?
+      ORDER BY created_at DESC
+      LIMIT ?
+    `);
+  }
+
+  /** Executes a batch inside a single BEGIN IMMEDIATE transaction (re-entrant safe). */
+  withTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec("BEGIN IMMEDIATE;");
+    this.txDepth++;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT;");
+      return result;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      this.txDepth--;
+    }
+  }
+
+  quickCheck(): { ok: boolean; details: string[] } {
+    const rows = this.db.prepare("PRAGMA quick_check;").all() as Array<Record<string, unknown>>;
+    const details = rows.map((r) => String(Object.values(r)[0] ?? ""));
+    return { ok: details.length === 1 && details[0] === "ok", details };
+  }
+
+  walCheckpoint(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): { busy: number; log: number; checkpointed: number } {
+    const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode});`).get() as Record<string, unknown> | undefined;
+    return {
+      busy: Number(row?.busy ?? 0),
+      log: Number(row?.log ?? 0),
+      checkpointed: Number(row?.checkpointed ?? 0),
+    };
+  }
+
+  getPragmaSnapshot(): Record<string, unknown> {
+    const readOne = (sql: string) => {
+      const r = this.db.prepare(sql).get() as Record<string, unknown> | undefined;
+      return r ? Object.values(r)[0] : null;
+    };
+    return {
+      journal_mode: readOne("PRAGMA journal_mode;"),
+      synchronous: readOne("PRAGMA synchronous;"),
+      temp_store: readOne("PRAGMA temp_store;"),
+      cache_size: readOne("PRAGMA cache_size;"),
+      mmap_size: readOne("PRAGMA mmap_size;"),
+      wal_autocheckpoint: readOne("PRAGMA wal_autocheckpoint;"),
+      busy_timeout: readOne("PRAGMA busy_timeout;"),
+    };
   }
 
   setEmbeddingProvider(provider: EmbeddingProvider): void {
@@ -126,6 +265,8 @@ export class CortexIndex {
       CREATE INDEX IF NOT EXISTS idx_engrams_created_at ON engrams(created_at);
       CREATE INDEX IF NOT EXISTS idx_engrams_project_role ON engrams(project_slug, author_role, source_platform);
       CREATE INDEX IF NOT EXISTS idx_engrams_visibility ON engrams(private, redacted);
+      CREATE INDEX IF NOT EXISTS idx_engrams_session_created ON engrams(source_conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_engrams_shelf_proj_created ON engrams(shelf, project_slug, created_at DESC);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS engrams_fts USING fts5(
         engram_id UNINDEXED,
@@ -317,30 +458,13 @@ export class CortexIndex {
   }
 
   hasIdempotencyKey(key: string): string | null {
-    const row = this.db
-      .prepare("SELECT engram_id FROM engrams WHERE idempotency_key = ?")
-      .get(key) as Record<string, unknown> | undefined;
+    const row = this.stmtHasIdemp.get(key) as Record<string, unknown> | undefined;
     return row ? String(row.engram_id) : null;
   }
 
   indexEngram(engram: Engram): void {
-    const known = this.db.prepare("SELECT 1 FROM engrams WHERE engram_id = ?").get(engram.engram_id);
-    const upsert = this.db.prepare(`
-      INSERT INTO engrams (
-        engram_id, created_at, author_role, shelf, source_platform, source_app,
-        source_conversation_id, idempotency_key, title, content, redacted, private,
-        pasted_mixed, word_count, tags_json, project_slug, version_of, payload_hash, envelope_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(engram_id) DO UPDATE SET
-        content = excluded.content,
-        redacted = excluded.redacted,
-        private = excluded.private,
-        shelf = excluded.shelf,
-        tags_json = excluded.tags_json,
-        project_slug = excluded.project_slug
-    `);
-
-    upsert.run(
+    const known = this.stmtExistsEngram.get(engram.engram_id);
+    this.stmtUpsertEngram.run(
       engram.engram_id,
       engram.created_at,
       engram.author_role,
@@ -365,32 +489,22 @@ export class CortexIndex {
     // Keep FTS5 strictly free of redacted or private payloads. Finding a row there by its ID reads the whole table, so a new
     // record, which has none, skips it.
     if (known) {
-      this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engram.engram_id);
-      this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engram.engram_id);
-      this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engram.engram_id);
+      this.stmtDelFts.run(engram.engram_id);
+      this.stmtDelFtsHuman.run(engram.engram_id);
+      this.stmtDelFtsAi.run(engram.engram_id);
     }
     if (!engram.redacted && !engram.private && engram.content !== null) {
       const tagStr = engram.tags.join(" ");
-      this.db
-        .prepare("INSERT INTO engrams_fts (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-        .run(engram.engram_id, engram.title, engram.content, tagStr);
+      this.stmtInsFts.run(engram.engram_id, engram.title, engram.content, tagStr);
       if (engram.author_role === "self") {
-        this.db
-          .prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-          .run(engram.engram_id, engram.title, engram.content, tagStr);
+        this.stmtInsFtsHuman.run(engram.engram_id, engram.title, engram.content, tagStr);
       } else if (engram.author_role === "ai") {
-        this.db
-          .prepare("INSERT INTO fts_ai (engram_id, title, content, tags) VALUES (?, ?, ?, ?)")
-          .run(engram.engram_id, engram.title, engram.content, tagStr);
+        this.stmtInsFtsAi.run(engram.engram_id, engram.title, engram.content, tagStr);
       }
     }
 
-    const insSynapse = this.db.prepare(`
-      INSERT OR REPLACE INTO synapses (source_id, target_id, relation, weight)
-      VALUES (?, ?, ?, ?)
-    `);
     for (const s of engram.synapses) {
-      insSynapse.run(engram.engram_id, s.target_id, s.relation, s.weight);
+      this.stmtInsSynapse.run(engram.engram_id, s.target_id, s.relation, s.weight);
     }
 
     // Deterministically mark any Folio linked to this project_slug as stale ONLY for shelf === "kept".
@@ -398,6 +512,7 @@ export class CortexIndex {
     if (engram.project_slug && (engram.shelf ?? "kept") === "kept") {
       this.markFoliosStaleForProject(engram.project_slug);
     }
+    this.invalidateCaches();
   }
 
   async indexEmbeddingIfAvailable(engram: Engram): Promise<boolean> {
@@ -413,11 +528,12 @@ export class CortexIndex {
 
   markRedacted(engramId: string): void {
     this.db.prepare("UPDATE engrams SET content = NULL, redacted = 1 WHERE engram_id = ?").run(engramId);
-    this.db.prepare("DELETE FROM engrams_fts WHERE engram_id = ?").run(engramId);
-    this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engramId);
-    this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engramId);
+    this.stmtDelFts.run(engramId);
+    this.stmtDelFtsHuman.run(engramId);
+    this.stmtDelFtsAi.run(engramId);
     this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM bonds WHERE a = ?1 OR b = ?1").run(engramId);
+    this.invalidateCaches();
   }
 
   /** Dual-layer FTS5 search directly targeting `fts_human` or `fts_ai`. */
@@ -484,26 +600,25 @@ export class CortexIndex {
         );
       }
     }
+    this.invalidateCaches();
     return merged;
   }
 
   upsertSynapse(sourceId: string, targetId: string, relation: SynapseRelation, weight: number): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO synapses (source_id, target_id, relation, weight) VALUES (?, ?, ?, ?)")
-      .run(sourceId, targetId, relation, weight);
+    this.stmtInsSynapse.run(sourceId, targetId, relation, weight);
+    this.invalidateCaches();
   }
 
   deleteSynapse(sourceId: string, targetId: string, relation: SynapseRelation): void {
     this.db
       .prepare("DELETE FROM synapses WHERE source_id = ? AND target_id = ? AND relation = ?")
       .run(sourceId, targetId, relation);
+    this.invalidateCaches();
   }
 
   /** Fast O(1) lookup for citation verification and guardrail role checks (includes private/redacted flags). */
   getCitationMeta(engramId: string): Pick<Engram, "engram_id" | "author_role" | "private" | "redacted"> | null {
-    const row = this.db
-      .prepare("SELECT engram_id, author_role, private, redacted FROM engrams WHERE engram_id = ?")
-      .get(engramId) as Record<string, unknown> | undefined;
+    const row = this.stmtGetCitationMeta.get(engramId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       engram_id: String(row.engram_id),
@@ -542,28 +657,9 @@ export class CortexIndex {
     limit = 5,
   ): Array<{ engram_id: string; project_slug: string | null; author_role: AuthorRole; created_at: string; snippet: string }> {
     const cap = Math.min(Math.max(1, limit), 20);
-    const clauses = [
-      "private = 0",
-      "redacted = 0",
-      "shelf = 'saved'",
-      "author_role != 'other'",
-      "tags_json NOT LIKE '%\"layer:tool\"%'",
-    ];
-    const params: Array<string | number> = [];
-    if (projectSlug) {
-      clauses.push("project_slug = ?");
-      params.push(projectSlug);
-    }
-    params.push(cap);
-    const rows = this.db
-      .prepare(`
-        SELECT engram_id, project_slug, author_role, created_at, COALESCE(substr(content, 1, 100), '') AS snippet
-        FROM engrams
-        WHERE ${clauses.join(" AND ")}
-        ORDER BY created_at DESC
-        LIMIT ?
-      `)
-      .all(...params) as Array<Record<string, unknown>>;
+    const rows = (projectSlug
+      ? this.stmtListRecentSavedProj.all(projectSlug, cap)
+      : this.stmtListRecentSavedAll.all(cap)) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       engram_id: String(r.engram_id),
       project_slug: r.project_slug ? String(r.project_slug) : null,
@@ -608,6 +704,15 @@ export class CortexIndex {
    * Strictly excludes private = 1 and redacted = 1.
    */
   search(q: SearchQuery): SearchHit[] {
+    const cacheKey = JSON.stringify(q);
+    const cached = this.searchCache.get(cacheKey);
+    if (cached && cached.version === this.writeVersion) {
+      // Refresh LRU recency
+      this.searchCache.delete(cacheKey);
+      this.searchCache.set(cacheKey, cached);
+      return cached.hits.map((h) => ({ ...h }));
+    }
+
     const limit = q.limit ?? 20;
     const safeQuery = q.query
       .replace(/["*^():]/g, " ")
@@ -686,7 +791,7 @@ export class CortexIndex {
     `;
 
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    const hits = rows.map((r) => ({
       engram_id: String(r.engram_id),
       title: String(r.title),
       snippet: String(r.snippet),
@@ -699,6 +804,12 @@ export class CortexIndex {
       pasted_mixed: Boolean(r.pasted_mixed),
       score: Number(r.score),
     }));
+    if (this.searchCache.size >= SEARCH_CACHE_MAX) {
+      const oldest = this.searchCache.keys().next().value;
+      if (oldest !== undefined) this.searchCache.delete(oldest);
+    }
+    this.searchCache.set(cacheKey, { version: this.writeVersion, hits });
+    return hits.map((h) => ({ ...h }));
   }
 
   async hybridSearch(q: SearchQuery): Promise<SearchHit[]> {
@@ -771,16 +882,85 @@ export class CortexIndex {
   }
 
   getLatestEngramIdForSession(sessionId: string): string | null {
-    const row = this.db
-      .prepare(`
-        SELECT engram_id
-        FROM engrams
-        WHERE source_conversation_id = ? AND private = 0 AND redacted = 0
-        ORDER BY created_at DESC
-        LIMIT 1
-      `)
-      .get(sessionId) as Record<string, unknown> | undefined;
+    const row = this.stmtGetLatestSession.get(sessionId) as Record<string, unknown> | undefined;
     return row ? String(row.engram_id) : null;
+  }
+
+  /** Compact project summary for MCPFS cortex://projects resource. */
+  listProjectsSummary(limit = 50): Array<{ project_slug: string; kept: number; saved: number; artifacts: number; latest: string }> {
+    const rows = this.db
+      .prepare(`
+        SELECT
+          COALESCE(project_slug, '(unscoped)') AS slug,
+          SUM(CASE WHEN shelf = 'kept' THEN 1 ELSE 0 END) AS kept,
+          SUM(CASE WHEN shelf = 'saved' THEN 1 ELSE 0 END) AS saved,
+          SUM(CASE WHEN tags_json LIKE '%"layer:artifact"%' THEN 1 ELSE 0 END) AS artifacts,
+          MAX(created_at) AS latest
+        FROM engrams
+        WHERE private = 0 AND redacted = 0
+        GROUP BY slug
+        ORDER BY latest DESC
+        LIMIT ?
+      `)
+      .all(Math.min(200, Math.max(1, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      project_slug: String(r.slug),
+      kept: Number(r.kept ?? 0),
+      saved: Number(r.saved ?? 0),
+      artifacts: Number(r.artifacts ?? 0),
+      latest: String(r.latest ?? ""),
+    }));
+  }
+
+  /** Compact list of indexed <1KB artifact pointers for a project (or all projects). */
+  listArtifacts(projectSlug?: string | null, limit = 50): Array<{
+    engram_id: string;
+    project_slug: string | null;
+    title: string;
+    created_at: string;
+    tags: string[];
+    content: string;
+  }> {
+    const cap = Math.min(200, Math.max(1, limit));
+    const rows = (projectSlug
+      ? this.db
+          .prepare(`
+            SELECT engram_id, project_slug, title, created_at, tags_json, COALESCE(content, '') AS content
+            FROM engrams
+            WHERE private = 0 AND redacted = 0 AND shelf = 'saved' AND project_slug = ? AND tags_json LIKE '%"layer:artifact"%'
+            ORDER BY created_at DESC
+            LIMIT ?
+          `)
+          .all(projectSlug, cap)
+      : this.db
+          .prepare(`
+            SELECT engram_id, project_slug, title, created_at, tags_json, COALESCE(content, '') AS content
+            FROM engrams
+            WHERE private = 0 AND redacted = 0 AND shelf = 'saved' AND tags_json LIKE '%"layer:artifact"%'
+            ORDER BY created_at DESC
+            LIMIT ?
+          `)
+          .all(cap)) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      title: String(r.title),
+      created_at: String(r.created_at),
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+      content: String(r.content ?? ""),
+    }));
+  }
+
+  /** Updates an existing artifact pointer card in-place in the index without duplicating rows. */
+  updateArtifactPointerIndex(engramId: string, title: string, content: string, tags: string[], projectSlug: string | null): void {
+    this.db
+      .prepare("UPDATE engrams SET title = ?, content = ?, tags_json = ?, project_slug = ?, created_at = ? WHERE engram_id = ?")
+      .run(title, content, JSON.stringify(tags), projectSlug, new Date().toISOString(), engramId);
+    this.stmtDelFts.run(engramId);
+    this.stmtDelFtsHuman.run(engramId);
+    this.stmtDelFtsAi.run(engramId);
+    this.stmtInsFts.run(engramId, title, content, tags.join(" "));
+    this.invalidateCaches();
   }
 
   getAuditIndexSummary(): {
@@ -846,6 +1026,10 @@ export class CortexIndex {
   }
 
   getDigestStats(): DigestStats {
+    if (this.digestCache && this.digestCache.version === this.writeVersion) {
+      return this.digestCache.stats;
+    }
+
     const shelfRows = this.db
       .prepare("SELECT shelf, COUNT(*) AS cnt FROM engrams WHERE private = 0 AND redacted = 0 GROUP BY shelf")
       .all() as Array<Record<string, unknown>>;
@@ -899,13 +1083,19 @@ export class CortexIndex {
       `)
       .all() as Array<Record<string, unknown>>;
 
+    // Cap tool-friction scan to the latest 5,000 recent tool rows (30-day window) so digest stays fast at scale.
+    const cutoffIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
     const toolRows = this.db
       .prepare(`
         SELECT content
         FROM engrams
-        WHERE private = 0 AND redacted = 0 AND (author_role = 'other' OR tags_json LIKE '%"layer:tool"%')
+        WHERE private = 0 AND redacted = 0
+          AND (author_role = 'other' OR tags_json LIKE '%"layer:tool"%')
+          AND created_at >= ?
+        ORDER BY created_at DESC
+        LIMIT ?
       `)
-      .all() as Array<Record<string, unknown>>;
+      .all(cutoffIso, DIGEST_TOOL_LIMIT) as Array<Record<string, unknown>>;
 
     const toolCounts = new Map<string, { count: number; errors: number }>();
     for (const r of toolRows) {
@@ -921,7 +1111,7 @@ export class CortexIndex {
       .map(([tool, v]) => ({ tool, count: v.count, errors: v.errors }))
       .sort((a, b) => b.errors - a.errors || b.count - a.count);
 
-    return {
+    const stats: DigestStats = {
       generated_at: new Date().toISOString(),
       total_kept: totalKept,
       total_saved: totalSaved,
@@ -942,6 +1132,8 @@ export class CortexIndex {
       tool_total: toolRows.length,
       top_tools: topTools,
     };
+    this.digestCache = { version: this.writeVersion, stats };
+    return stats;
   }
 
   getPublicEngram(engramId: string): Record<string, unknown> | null {

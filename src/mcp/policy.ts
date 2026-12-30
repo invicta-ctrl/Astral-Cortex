@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type {
   AuthorRole,
   CortexConfig,
@@ -15,7 +16,8 @@ import type {
 } from "../types.js";
 import type { PartitionedLedger } from "../ledger/store.js";
 import type { CortexIndex } from "../index/sqlite.js";
-import type { CortexEngine } from "../engine.js";
+import type { CortexEngine, RegisterArtifactInput } from "../engine.js";
+import { defaultAiSessionsDir } from "../ingest/adapters/index.js";
 import { makeProposalId } from "../ledger/ulid.js";
 import { renderFolioMarkdown, verifyFolioCitations } from "../folio/folio.js";
 import {
@@ -51,6 +53,7 @@ export class McpPolicyService {
   private readonly ipcLog: IpcEnvelope[] = [];
   /** The last records each client opened, in memory only. */
   private readonly opened = new Map<string, Array<{ id: string; at: number }>>();
+  private readonly resourceCache = new Map<string, { mtimeMs: number; mimeType: string; text: string }>();
   readonly synapseBus = new SynapseEventBus();
 
   constructor(
@@ -322,6 +325,17 @@ export class McpPolicyService {
     return { ok: true, data: res };
   }
 
+  registerArtifact(ctx: ClientContext, input: RegisterArtifactInput): PolicyResponse {
+    const denied = this.guard(ctx, "write", "artifact_register", "write");
+    if (denied) return denied;
+    if (!this.engine) {
+      return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
+    }
+    const res = this.engine.registerArtifact(input);
+    this.recordAllow(ctx, "artifact_register", [res.engram_id]);
+    return { ok: true, data: res };
+  }
+
   proposeEngram(
     ctx: ClientContext,
     payload: { title: string; content: string; author_role: AuthorRole; project_slug?: string; tags?: string[] },
@@ -467,6 +481,100 @@ export class McpPolicyService {
       const snap = this.index.getSpineSnapshot(200);
       this.recordAllow(ctx, uri, snap.nodes.map((n) => n.engram_id));
       return { ok: true, data: { mimeType: "application/json", text: JSON.stringify(snap, null, 2) } };
+    }
+
+    if (uri === "cortex://projects") {
+      const projects = this.index.listProjectsSummary(50);
+      this.recordAllow(ctx, uri, []);
+      return { ok: true, data: { mimeType: "application/json", text: JSON.stringify({ projects }, null, 2) } };
+    }
+
+    const handoffMatch = /^cortex:\/\/project\/([a-z0-9._-]+)\/handoff$/i.exec(uri);
+    if (handoffMatch) {
+      const slug = handoffMatch[1]!.toLowerCase();
+      const handoffDir = join(defaultAiSessionsDir(), "handoffs");
+      const mdPath = join(handoffDir, `${slug}.md`);
+      const jsonPath = join(handoffDir, `${slug}.json`);
+      const target = existsSync(mdPath) ? mdPath : existsSync(jsonPath) ? jsonPath : null;
+      if (!target) {
+        this.recordAllow(ctx, uri, []);
+        return { ok: true, data: { mimeType: "text/markdown", text: `# Handoff (${slug})\nNo active handoff file.\n` } };
+      }
+      const mtimeMs = statSync(target).mtimeMs;
+      const cached = this.resourceCache.get(uri);
+      if (cached && cached.mtimeMs === mtimeMs) {
+        this.recordAllow(ctx, uri, []);
+        return { ok: true, data: { mimeType: cached.mimeType, text: cached.text } };
+      }
+      const text = readFileSync(target, "utf8").slice(0, 1500);
+      const mimeType = target.endsWith(".json") ? "application/json" : "text/markdown";
+      this.resourceCache.set(uri, { mtimeMs, mimeType, text });
+      this.recordAllow(ctx, uri, []);
+      return { ok: true, data: { mimeType, text } };
+    }
+
+    const artMatch = /^cortex:\/\/project\/([a-z0-9._-]+)\/artifacts$/i.exec(uri);
+    if (artMatch) {
+      const slug = artMatch[1]!.toLowerCase();
+      const artifacts = this.index.listArtifacts(slug, 50).map((a) => {
+        let parsed: Record<string, unknown> = {};
+        try { parsed = JSON.parse(a.content) as Record<string, unknown>; } catch { /* raw */ }
+        return { engram_id: a.engram_id, title: a.title, created_at: a.created_at, ...parsed };
+      });
+      this.recordAllow(ctx, uri, artifacts.map((a) => a.engram_id));
+      return { ok: true, data: { mimeType: "application/json", text: JSON.stringify({ project_slug: slug, count: artifacts.length, artifacts }, null, 2) } };
+    }
+
+    if (uri === "cortex://digests/summary") {
+      const digestsDir = join(defaultAiSessionsDir(), "digests");
+      const files = ["sessions-index.json", "project-activity.md", "tool-friction.md"];
+      let maxMtime = 0;
+      const present: string[] = [];
+      for (const f of files) {
+        const p = join(digestsDir, f);
+        if (existsSync(p)) {
+          present.push(p);
+          maxMtime = Math.max(maxMtime, statSync(p).mtimeMs);
+        }
+      }
+      const cached = this.resourceCache.get(uri);
+      if (cached && maxMtime > 0 && cached.mtimeMs === maxMtime) {
+        this.recordAllow(ctx, uri, []);
+        return { ok: true, data: { mimeType: cached.mimeType, text: cached.text } };
+      }
+      const parts = present.map((p) => `## ${basename(p)}\n${readFileSync(p, "utf8").slice(0, 1800)}`);
+      const text = parts.length ? parts.join("\n\n---\n\n") : JSON.stringify(this.index.getDigestStats(), null, 2);
+      const mimeType = parts.length ? "text/markdown" : "application/json";
+      if (maxMtime > 0) this.resourceCache.set(uri, { mtimeMs: maxMtime, mimeType, text });
+      this.recordAllow(ctx, uri, []);
+      return { ok: true, data: { mimeType, text } };
+    }
+
+    if (uri === "cortex://bus/inbox") {
+      const busPath = join(defaultAiSessionsDir(), "bus", "bus.sqlite");
+      let messages: Array<Record<string, unknown>> = [];
+      if (existsSync(busPath)) {
+        let busDb: DatabaseSync | undefined;
+        try {
+          busDb = new DatabaseSync(busPath, { readOnly: true });
+          busDb.exec("PRAGMA busy_timeout = 500;");
+          messages = busDb
+            .prepare(`
+              SELECT id, sender, recipient, project_slug, intent, status, created_at, expires_at, substr(payload_json, 1, 240) AS payload_preview
+              FROM bus_messages
+              WHERE status = 'open' AND (expires_at IS NULL OR expires_at > ?)
+              ORDER BY created_at DESC
+              LIMIT 30
+            `)
+            .all(new Date().toISOString()) as Array<Record<string, unknown>>;
+        } catch {
+          messages = [];
+        } finally {
+          try { busDb?.close(); } catch { /* ignore */ }
+        }
+      }
+      this.recordAllow(ctx, uri, []);
+      return { ok: true, data: { mimeType: "application/json", text: JSON.stringify({ count: messages.length, messages }, null, 2) } };
     }
 
     return { ok: false, error: "UNKNOWN_RESOURCE", message: `Unsupported resource URI: ${uri}` };

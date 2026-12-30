@@ -234,12 +234,30 @@ export function createCortexMcpServer(
     async (args) => toToolResult(policy.applySync(defaultClient, args)),
   );
 
+  server.tool(
+    "artifact_register",
+    "Register a compact (<1 KB) artifact pointer card onto shelf='saved' (tag: layer:artifact). Deduplicates by sha256 or location; never stores binary blobs.",
+    {
+      project_slug: z.string().min(1),
+      artifact_type: z.enum(["image", "map", "doc", "spec", "code", "other"]),
+      location: z.string().min(1),
+      summary: z.string().min(1),
+      sha256: z.string().optional(),
+      meta: z.record(z.string(), z.unknown()).optional(),
+      source_app: z.string().optional(),
+    },
+    async (args) => toToolResult(policy.registerArtifact(defaultClient, args)),
+  );
+
   // Read-only cortex:// MCP Resources (mcpfs compatible)
   const staticResources = [
     { name: "status", uri: "cortex://status", mimeType: "application/json" },
     { name: "engrams", uri: "cortex://engrams", mimeType: "application/json" },
     { name: "folios", uri: "cortex://folios", mimeType: "application/json" },
     { name: "spine", uri: "cortex://graph/spine", mimeType: "application/json" },
+    { name: "projects", uri: "cortex://projects", mimeType: "application/json" },
+    { name: "digests-summary", uri: "cortex://digests/summary", mimeType: "text/markdown" },
+    { name: "bus-inbox", uri: "cortex://bus/inbox", mimeType: "application/json" },
   ];
 
   for (const r of staticResources) {
@@ -269,6 +287,30 @@ export function createCortexMcpServer(
     new ResourceTemplate("cortex://folio/{slug}", { list: undefined }),
     async (uri, vars) => {
       const res = policy.readResource(defaultClient, `cortex://folio/${String(vars.slug)}`);
+      if (!res.ok || !res.data) {
+        throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
+      }
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+    },
+  );
+
+  server.resource(
+    "project-handoff",
+    new ResourceTemplate("cortex://project/{slug}/handoff", { list: undefined }),
+    async (uri, vars) => {
+      const res = policy.readResource(defaultClient, `cortex://project/${String(vars.slug)}/handoff`);
+      if (!res.ok || !res.data) {
+        throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
+      }
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+    },
+  );
+
+  server.resource(
+    "project-artifacts",
+    new ResourceTemplate("cortex://project/{slug}/artifacts", { list: undefined }),
+    async (uri, vars) => {
+      const res = policy.readResource(defaultClient, `cortex://project/${String(vars.slug)}/artifacts`);
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }

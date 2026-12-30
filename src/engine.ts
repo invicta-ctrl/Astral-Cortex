@@ -20,6 +20,29 @@ import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
 import { buildAndSaveFolio, type BuildFolioInput } from "./folio/folio.js";
 import { McpPolicyService } from "./mcp/policy.js";
 
+export type ArtifactType = "image" | "map" | "doc" | "spec" | "code" | "other";
+
+export interface RegisterArtifactInput {
+  project_slug: string;
+  artifact_type: ArtifactType;
+  location: string;
+  summary: string;
+  sha256?: string;
+  meta?: Record<string, unknown>;
+  source_app?: string;
+}
+
+export interface RegisterArtifactResult {
+  engram_id: string;
+  deduplicated: boolean;
+  updated: boolean;
+  bytes: number;
+  sha256: string;
+  project_slug: string;
+}
+
+const ARTIFACT_MAX_BYTES = 960;
+
 export class CortexEngine {
   readonly config: CortexConfig;
   readonly ledger: PartitionedLedger;
@@ -243,76 +266,78 @@ export class CortexEngine {
     const sessTag = shortSessionTag(input.session_id);
     const srcTag = sourceTag(input.source_app);
 
-    for (const turn of sorted) {
-      const normalizedContent = turn.author_role === "other"
-        ? capOtherContent(turn.content)
-        : turn.content.trim();
-      if (isNoiseMessage(normalizedContent)) {
-        continue;
-      }
-
-      const contentHash = sha256Hex(normalizedContent);
-      const idempKey = `session:${input.session_id}:${turn.turn_index}:${contentHash}`;
-
-      this.ledger.withWriteLock(() => {
-        const existingId = this.index.hasIdempotencyKey(idempKey);
-        if (existingId) {
-          skippedDuplicates++;
-          prevEngramId = existingId;
-          linkedKeptAnchor = true;
-          linkedParentAnchor = true;
-          return;
-        }
-
-        const synapses: Array<{ target_id: string; relation: "authored" | "provenance" | "inferred"; weight: number }> = [];
-        if (prevEngramId) {
-          synapses.push({
-            target_id: prevEngramId,
-            relation: turn.author_role === "self" ? "authored" : "provenance",
-            weight: 1.0,
-          });
-        }
-        if (!linkedParentAnchor && parentAnchorId) {
-          synapses.push({ target_id: parentAnchorId, relation: "inferred", weight: 0.5 });
-          linkedParentAnchor = true;
-        }
-        if (!linkedKeptAnchor && keptAnchors.length > 0) {
-          for (const targetId of keptAnchors) {
-            synapses.push({ target_id: targetId, relation: "inferred", weight: 0.4 });
+    this.ledger.withWriteLock(() => {
+      this.index.withTransaction(() => {
+        for (const turn of sorted) {
+          const normalizedContent = turn.author_role === "other"
+            ? capOtherContent(turn.content)
+            : turn.content.trim();
+          if (isNoiseMessage(normalizedContent)) {
+            continue;
           }
-          linkedKeptAnchor = true;
+
+          const contentHash = sha256Hex(normalizedContent);
+          const idempKey = `session:${input.session_id}:${turn.turn_index}:${contentHash}`;
+
+          const existingId = this.index.hasIdempotencyKey(idempKey);
+          if (existingId) {
+            skippedDuplicates++;
+            prevEngramId = existingId;
+            linkedKeptAnchor = true;
+            linkedParentAnchor = true;
+            continue;
+          }
+
+          const synapses: Array<{ target_id: string; relation: "authored" | "provenance" | "inferred"; weight: number }> = [];
+          if (prevEngramId) {
+            synapses.push({
+              target_id: prevEngramId,
+              relation: turn.author_role === "self" ? "authored" : "provenance",
+              weight: 1.0,
+            });
+          }
+          if (!linkedParentAnchor && parentAnchorId) {
+            synapses.push({ target_id: parentAnchorId, relation: "inferred", weight: 0.5 });
+            linkedParentAnchor = true;
+          }
+          if (!linkedKeptAnchor && keptAnchors.length > 0) {
+            for (const targetId of keptAnchors) {
+              synapses.push({ target_id: targetId, relation: "inferred", weight: 0.4 });
+            }
+            linkedKeptAnchor = true;
+          }
+
+          const hasExplicitLayer = (turn.tags ?? []).some((t) => t.startsWith("layer:"));
+          const isCompactTool = turn.author_role === "other" && normalizedContent.startsWith("[Tool:");
+          const defaultLayer = isCompactTool ? "layer:tool" : "layer:ai-session";
+          const tags = normalizeTags([
+            ...(hasExplicitLayer ? [] : [defaultLayer]),
+            ...(turn.tags ?? []),
+            srcTag,
+            sessTag,
+          ]);
+
+          const eng = this.append({
+            author_role: turn.author_role,
+            shelf: "saved",
+            source_platform: platform,
+            source_app: input.source_app,
+            source_conversation_id: input.session_id,
+            idempotency_key: idempKey,
+            title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
+            content: normalizedContent,
+            created_at: turn.occurred_at,
+            project_slug: input.project_slug ?? null,
+            tags,
+            synapses,
+          });
+
+          prevEngramId = eng.engram_id;
+          ingestedIds.push(eng.engram_id);
+          secretsScrubbed += eng.redaction_summary?.secrets_scrubbed ?? 0;
         }
-
-        const hasExplicitLayer = (turn.tags ?? []).some((t) => t.startsWith("layer:"));
-        const isCompactTool = turn.author_role === "other" && normalizedContent.startsWith("[Tool:");
-        const defaultLayer = isCompactTool ? "layer:tool" : "layer:ai-session";
-        const tags = normalizeTags([
-          ...(hasExplicitLayer ? [] : [defaultLayer]),
-          ...(turn.tags ?? []),
-          srcTag,
-          sessTag,
-        ]);
-
-        const eng = this.append({
-          author_role: turn.author_role,
-          shelf: "saved",
-          source_platform: platform,
-          source_app: input.source_app,
-          source_conversation_id: input.session_id,
-          idempotency_key: idempKey,
-          title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
-          content: normalizedContent,
-          created_at: turn.occurred_at,
-          project_slug: input.project_slug ?? null,
-          tags,
-          synapses,
-        });
-
-        prevEngramId = eng.engram_id;
-        ingestedIds.push(eng.engram_id);
-        secretsScrubbed += eng.redaction_summary?.secrets_scrubbed ?? 0;
       });
-    }
+    });
 
     return {
       session_id: input.session_id,
@@ -321,6 +346,106 @@ export class CortexEngine {
       skipped_duplicates: skippedDuplicates,
       secrets_scrubbed: secretsScrubbed,
     };
+  }
+
+  /**
+   * Registers a compact (<1 KB) artifact pointer card on `shelf: "saved"` with tag `layer:artifact`.
+   * Never stores raw binary payloads; deduplicates by sha256 or normalized location without ledger spam.
+   */
+  registerArtifact(input: RegisterArtifactInput): RegisterArtifactResult {
+    assertNotMoved(this.config.homeDir);
+    const slug = (input.project_slug || "general")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "general";
+    const loc = scrubSecrets(input.location.trim()).scrubbed.slice(0, 260);
+    const locHash = sha256Hex(loc.toLowerCase()).slice(0, 16);
+    const contentSha = (input.sha256?.trim().toLowerCase() || sha256Hex(loc)).slice(0, 64);
+    const cleanSummary = scrubSecrets(input.summary.trim().replace(/\s+/g, " ")).scrubbed.slice(0, 420);
+    const compactMeta: Record<string, unknown> = {};
+    if (input.meta && typeof input.meta === "object") {
+      for (const [k, v] of Object.entries(input.meta).slice(0, 8)) {
+        if (typeof v === "number" || typeof v === "boolean") compactMeta[k] = v;
+        else if (typeof v === "string") compactMeta[k] = scrubSecrets(v).scrubbed.slice(0, 100);
+        else if (Array.isArray(v)) compactMeta[k] = v.slice(0, 6).map((x) => scrubSecrets(String(x)).scrubbed.slice(0, 60));
+      }
+    }
+
+    const cardObj = {
+      artifact_type: input.artifact_type,
+      location: loc,
+      sha256: contentSha,
+      summary: cleanSummary,
+      ...(Object.keys(compactMeta).length ? { meta: compactMeta } : {}),
+    };
+    let cardText = JSON.stringify(cardObj);
+    if (Buffer.byteLength(cardText, "utf8") > ARTIFACT_MAX_BYTES) {
+      cardObj.summary = cleanSummary.slice(0, 180);
+      delete (cardObj as Record<string, unknown>).meta;
+      cardText = JSON.stringify(cardObj).slice(0, ARTIFACT_MAX_BYTES);
+    }
+
+    const title = `[Artifact:${input.artifact_type}] ${loc.split(/[\\/]/).pop() || loc}`.slice(0, 140);
+    const tags = normalizeTags([
+      "layer:artifact",
+      `artifact:${input.artifact_type}`,
+      `sha:${contentSha.slice(0, 16)}`,
+      `loc:${locHash}`,
+      sourceTag(input.source_app ?? "astral-artifact"),
+    ]);
+
+    return this.ledger.withWriteLock(() => {
+      const shaKey = `artifact:sha:${contentSha}`;
+      const locKey = `artifact:loc:${locHash}`;
+      const existingBySha = this.index.hasIdempotencyKey(shaKey);
+      if (existingBySha) {
+        return {
+          engram_id: existingBySha,
+          deduplicated: true,
+          updated: false,
+          bytes: Buffer.byteLength(cardText, "utf8"),
+          sha256: contentSha,
+          project_slug: slug,
+        };
+      }
+      const existingByLoc = this.index.hasIdempotencyKey(locKey);
+      if (existingByLoc) {
+        // Update index pointer in-place so repeated edits to the same file never spam the append-only ledger.
+        this.index.updateArtifactPointerIndex(existingByLoc, title, cardText, tags, slug);
+        return {
+          engram_id: existingByLoc,
+          deduplicated: false,
+          updated: true,
+          bytes: Buffer.byteLength(cardText, "utf8"),
+          sha256: contentSha,
+          project_slug: slug,
+        };
+      }
+
+      const idempKey = input.sha256 ? shaKey : locKey;
+      const eng = this.append({
+        author_role: "other",
+        shelf: "saved",
+        source_platform: "local",
+        source_app: input.source_app ?? "astral-artifact",
+        source_conversation_id: `artifacts:${slug}`,
+        idempotency_key: idempKey,
+        title,
+        content: cardText,
+        project_slug: slug,
+        tags,
+      });
+
+      return {
+        engram_id: eng.engram_id,
+        deduplicated: false,
+        updated: false,
+        bytes: Buffer.byteLength(cardText, "utf8"),
+        sha256: contentSha,
+        project_slug: slug,
+      };
+    });
   }
 }
 

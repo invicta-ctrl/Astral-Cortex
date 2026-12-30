@@ -1,6 +1,7 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import type { CortexEngine } from "../../engine.js";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import type { ArtifactType, CortexEngine } from "../../engine.js";
 import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { GeminiCliAdapter } from "./gemini-cli.js";
@@ -37,7 +38,121 @@ export interface WatchReport {
   turns_ingested: number;
   skipped_duplicates: number;
   secrets_scrubbed: number;
+  artifacts_indexed?: number;
   errors: string[];
+}
+
+function readImageDimensions(filePath: string): { width: number; height: number } | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(64);
+    const bytes = readSync(fd, buf, 0, 64, 0);
+    if (bytes < 24) return null;
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+    if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP" && buf.toString("ascii", 12, 16) === "VP8X" && bytes >= 30) {
+      const w = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+      const h = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
+      return { width: w, height: h };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function classifyArtifactExt(ext: string): ArtifactType {
+  const e = ext.toLowerCase();
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(e)) return "image";
+  if ([".geojson", ".kml", ".gpx"].includes(e)) return "map";
+  if ([".md", ".txt", ".pdf", ".docx", ".pptx", ".xlsx"].includes(e)) return "doc";
+  if ([".json", ".yaml", ".yml", ".toml", ".sql"].includes(e)) return "spec";
+  if ([".ts", ".tsx", ".js", ".mjs", ".py", ".rs", ".go", ".ps1"].includes(e)) return "code";
+  return "other";
+}
+
+/** Lightweight zero-LLM sweep over ai-sessions/artifacts/ registering <1 KB pointer cards. */
+export function sweepArtifactsDir(engine: CortexEngine, artifactsDir: string, store: CursorStore, dryRun = false): number {
+  if (!existsSync(artifactsDir)) return 0;
+  let count = 0;
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 3) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) { walk(full, depth + 1); continue; }
+      if (!ent.isFile()) continue;
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      const prev = store.cursors[full];
+      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) continue;
+      const ext = extname(ent.name);
+      const artifactType = classifyArtifactExt(ext);
+      const rel = full.slice(artifactsDir.length).replace(/^[\\/]+/, "").replace(/\\/g, "/");
+      const firstSeg = rel.includes("/") ? rel.split("/")[0]! : "general";
+      const projectSlug = firstSeg.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
+      const hash = createHash("sha256");
+      let summary = `${basename(full)} (${st.size} bytes)`;
+      const meta: Record<string, unknown> = { bytes: st.size, ext: ext.toLowerCase() };
+
+      if (st.size <= 4 * 1024 * 1024) {
+        const raw = readFileSync(full);
+        hash.update(raw);
+        if (artifactType === "doc" || artifactType === "spec" || artifactType === "code") {
+          const text = raw.toString("utf8").slice(0, 8192);
+          const headings = text
+            .split(/\r?\n/)
+            .filter((l) => /^#{1,3}\s+/.test(l))
+            .slice(0, 5)
+            .map((l) => l.replace(/^#+\s+/, "").trim());
+          if (headings.length) {
+            summary = `${headings[0]} — ${headings.slice(1).join("; ") || basename(full)}`.slice(0, 260);
+            meta.headings = headings;
+          }
+        } else if (artifactType === "image") {
+          const dims = readImageDimensions(full);
+          if (dims) {
+            summary = `${basename(full)} (${dims.width}x${dims.height}, ${st.size} bytes)`;
+            meta.width = dims.width;
+            meta.height = dims.height;
+          }
+        }
+      } else {
+        hash.update(`${full}:${st.size}:${st.mtimeMs}`);
+      }
+      const digest = hash.digest("hex");
+      if (!dryRun) {
+        engine.registerArtifact({
+          project_slug: projectSlug,
+          artifact_type: artifactType,
+          location: `ai-sessions/artifacts/${rel}`,
+          summary,
+          sha256: digest,
+          meta,
+          source_app: "cortex-ingest-watch",
+        });
+      }
+      store.cursors[full] = {
+        path: full,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        lastLineOrIndex: 1,
+        sessionId: `artifact:${projectSlug}`,
+        contentHash: digest.slice(0, 16),
+      };
+      count++;
+    }
+  };
+  walk(artifactsDir, 0);
+  return count;
 }
 
 const MAX_LOG_BYTES = 512 * 1024;
@@ -219,11 +334,15 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
       }
     }
 
+    const artifactsDir = join(dirname(stateDir), "artifacts");
+    const artifactsIndexed = sweepArtifactsDir(engine, artifactsDir, store, dryRun);
+    report.artifacts_indexed = artifactsIndexed;
+
     if (!dryRun) {
       writeCursors(cursorPath, store);
       appendWatchLog(
         stateDir,
-        `OK source=${source} scanned=${report.files_scanned} unchanged=${report.files_unchanged} parsed=${report.files_parsed} ingested=${report.turns_ingested} dupes=${report.skipped_duplicates}`,
+        `OK source=${source} scanned=${report.files_scanned} unchanged=${report.files_unchanged} parsed=${report.files_parsed} ingested=${report.turns_ingested} dupes=${report.skipped_duplicates} artifacts=${artifactsIndexed}`,
       );
     }
   } finally {
