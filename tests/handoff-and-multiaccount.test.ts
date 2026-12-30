@@ -7,10 +7,16 @@ import { describe, it } from "node:test";
 import { CortexEngine } from "../src/engine.js";
 import { claimHandoff, packHandoffs, releaseHandoff, setHandoff, showHandoff } from "../src/handoff.js";
 import { ClaudeCodeAdapter, GeminiCliAdapter, runIngestWatch } from "../src/ingest/adapters/index.js";
+import { deriveProjectSlug } from "../src/ingest/adapters/shared.js";
 import { runAudit } from "../src/ingest/audit.js";
 import { writeWorkspaceIndex } from "../src/workspace-index.js";
 
 describe("Multi-Account Session Capture, Zero-LLM Handoff CLI & Workspace Indexer", () => {
+  it("names a project after its last folder for Windows and POSIX paths on any OS", () => {
+    assert.equal(deriveProjectSlug("C:\\work\\demo-app\\", "missing.json"), "demo-app");
+    assert.equal(deriveProjectSlug("/home/bob/demo-app", "missing.json"), "demo-app");
+  });
+
   it("discovers multiple Claude and Gemini profile roots, stamps safe account:* tags, preserves subagent ordering, and reports by_account in audit", () => {
     const dir = mkdtempSync(join(tmpdir(), "cortex-multiacc-"));
     const homeDir = join(dir, "home");

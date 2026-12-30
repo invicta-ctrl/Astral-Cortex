@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -100,7 +100,7 @@ export function deriveProjectSlug(cwd?: string | null, projectsJsonPath?: string
       return entry.slug;
     }
   }
-  const base = basename(cwd.replace(/[\\/]+$/, ""));
+  const base = win32.basename(cwd.replace(/[\\/]+$/, ""));
   return normalizeSlug(base);
 }
 

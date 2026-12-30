@@ -1,5 +1,5 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import type { CortexIndex } from "./index/sqlite.js";
 import { defaultAiSessionsDir, normalizeSlug } from "./ingest/adapters/index.js";
 import { scrubSecrets } from "./ingest/scrubber.js";
@@ -82,7 +82,7 @@ function sanitizeWorktrees(raw: string[] | undefined): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
-    const clean = basename(item.trim().replace(/[\\/]+$/, ""));
+    const clean = win32.basename(item.trim().replace(/[\\/]+$/, "")); // win32 splits on both / and \, on any OS
     if (!clean || clean === "." || clean === "..") continue;
     const safe = scrubField(clean, 48).replace(/[^a-zA-Z0-9._-]/g, "-");
     if (!safe || seen.has(safe)) continue;
