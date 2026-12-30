@@ -4,17 +4,27 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type {
   AuditEntry,
   AuthorRole,
+  DestinationStatus,
   Engram,
   Folio,
   GraphEdge,
   GraphNode,
   PermissionTier,
   Proposal,
+  SearchScope,
   Shelf,
   ShelfFilter,
   SpineSnapshotResponse,
   SynapseRelation,
 } from "../types.js";
+import {
+  assignBrainPlacement,
+  classifyOpenLoopBucket,
+  computeMurrayWeight,
+  computeNodeFlowMap,
+  computeTractId,
+} from "../brain-meta/index.js";
+import type { PriorCandidateMeta, ProvenanceRecord, ShingleRow } from "../ingest/provenance.js";
 import { alike, initLearning, strengthen, topicsOf, usedWith, type TopicGroup } from "./learning.js";
 import {
   cosineInt8,
@@ -36,6 +46,34 @@ export interface LearningFeedbackRow {
 
 const EXCLUDE_SYS_README_TAGS_SQL = (alias = "e") =>
   `lower(${alias}.tags_json) NOT LIKE '%"system:readme"%' AND lower(${alias}.tags_json) NOT LIKE '%"index:false"%'`;
+
+const AI_OPS_TAG_MARKERS = [
+  "layer:ai-session",
+  "layer:tool",
+  "layer:subagent",
+  "layer:system-event",
+  "synthetic:test",
+] as const;
+
+const PERSONAL_EXCLUDE_TAG_MARKERS = [
+  ...AI_OPS_TAG_MARKERS,
+  "origin:ai-drafted-pasted",
+  "origin:external-pasted",
+] as const;
+
+// Router rows count as AI-ops ONLY when on shelf='saved' OR explicitly tagged as AI-ops/synthetic.
+// Legitimate shelf='kept' memory_save captures stay visible in personal / recent_self.
+const ROUTER_AI_OPS_SQL = (alias = "e") =>
+  `((lower(COALESCE(${alias}.source_app, '')) = 'astral-router' OR lower(${alias}.tags_json) LIKE '%"source:astral-router"%') AND ${alias}.shelf = 'saved')`;
+
+const PERSONAL_EXCLUDE_TAGS_SQL = (alias = "e") =>
+  `${PERSONAL_EXCLUDE_TAG_MARKERS.map((t) => `lower(${alias}.tags_json) NOT LIKE '%"${t}"%'`).join(" AND ")} AND NOT ${ROUTER_AI_OPS_SQL(alias)}`;
+
+const AI_OPS_MATCH_SQL = (alias = "e") =>
+  `(${AI_OPS_TAG_MARKERS.map((t) => `lower(${alias}.tags_json) LIKE '%"${t}"%'`).join(" OR ")} OR ${ROUTER_AI_OPS_SQL(alias)})`;
+
+const PERSONAL_SCOPE_EXCLUDE_SQL = (alias = "e") =>
+  `${AI_OPS_TAG_MARKERS.map((t) => `lower(${alias}.tags_json) NOT LIKE '%"${t}"%'`).join(" AND ")} AND NOT ${ROUTER_AI_OPS_SQL(alias)}`;
 
 function hasSystemReadmeTag(tags: readonly string[] | string | null | undefined): boolean {
   if (!tags) return false;
@@ -97,6 +135,7 @@ export interface SearchQuery {
   query: string;
   author_role?: AuthorRole;
   shelf?: ShelfFilter;
+  scope?: SearchScope;
   project_slug?: string;
   source_app?: string;
   tag?: string;
@@ -121,6 +160,10 @@ export interface SearchHit {
   project_slug: string | null;
   pasted_mixed: boolean;
   score: number;
+  origin?: string | null;
+  prompt_lineage_id?: string | null;
+  human_delta?: string | null;
+  reused_count?: number;
 }
 
 export interface DigestStats {
@@ -140,6 +183,8 @@ export interface IndexState {
   proposals: Proposal[];
   audit: Array<Omit<AuditEntry, "id">>;
   settings: Record<string, string>;
+  /** Rebuild-preserved metadata flags (e.g. redact_names_on_read, client destination_status). */
+  meta?: Record<string, string>;
   /** Learned from use, so it cannot be worked out again. Missing in archives made before it existed. */
   bonds?: Array<{ a: string; b: string; weight: number; used_at: number }>;
 }
@@ -243,7 +288,12 @@ export class CortexIndex {
       ORDER BY created_at DESC
       LIMIT 1
     `);
-    this.stmtGetCitationMeta = this.db.prepare("SELECT engram_id, author_role, private, redacted FROM engrams WHERE engram_id = ?");
+    this.stmtGetCitationMeta = this.db.prepare(`
+      SELECT e.engram_id, e.author_role, e.private, e.redacted, e.tags_json, p.origin, p.pasted_mixed_override
+      FROM engrams e
+      LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+      WHERE e.engram_id = ?
+    `);
     this.stmtListRecentSavedAll = this.db.prepare(`
       SELECT engram_id, project_slug, author_role, created_at, COALESCE(substr(content, 1, 100), '') AS snippet
       FROM engrams
@@ -435,6 +485,7 @@ export class CortexIndex {
         created_at TEXT NOT NULL,
         decision_note TEXT,
         decided_at TEXT,
+        person_said TEXT,
         payload_json TEXT NOT NULL
       );
 
@@ -446,12 +497,48 @@ export class CortexIndex {
         tool_or_resource TEXT NOT NULL,
         allowed INTEGER NOT NULL,
         reason TEXT NOT NULL,
-        returned_ids_json TEXT NOT NULL
+        returned_ids_json TEXT NOT NULL,
+        destination_status TEXT NOT NULL DEFAULT 'local'
       );
 
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS engram_shingles (
+        shingle_hash TEXT NOT NULL,
+        engram_id TEXT NOT NULL,
+        author_role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        n INTEGER NOT NULL DEFAULT 5,
+        PRIMARY KEY (shingle_hash, engram_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_engram_shingles_hash_time ON engram_shingles(shingle_hash, created_at);
+      CREATE INDEX IF NOT EXISTS idx_engram_shingles_engram ON engram_shingles(engram_id);
+
+      CREATE TABLE IF NOT EXISTS engram_provenance (
+        engram_id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL,
+        prompt_lineage_id TEXT,
+        canonical_origin_id TEXT,
+        human_delta TEXT,
+        pasted_mixed_override INTEGER NOT NULL DEFAULT 0,
+        boost_multiplier REAL NOT NULL DEFAULT 1.0,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_engram_provenance_origin ON engram_provenance(origin);
+      CREATE INDEX IF NOT EXISTS idx_engram_provenance_lineage ON engram_provenance(prompt_lineage_id);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_human_delta USING fts5(
+        engram_id UNINDEXED,
+        human_delta,
+        tokenize = 'porter unicode61'
       );
 
       CREATE TABLE IF NOT EXISTS learning_feedback (
@@ -472,9 +559,23 @@ export class CortexIndex {
   private backfillDualFtsIfNeeded(): void {
     const countOf = (sql: string) =>
       Number((this.db.prepare(sql).get() as { c?: number } | undefined)?.c ?? 0);
-    const expectedHuman = countOf(
-      "SELECT COUNT(*) AS c FROM engrams WHERE author_role = 'self' AND private = 0 AND redacted = 0 AND content IS NOT NULL",
-    );
+    // P1-1: Respect provenance + pasted tags so fts_human never restores raw pasted AI/external text on restart.
+    const expectedHumanSql = `
+      FROM engrams e
+      LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+      WHERE e.author_role = 'self' AND e.private = 0 AND e.redacted = 0 AND e.content IS NOT NULL
+        AND NOT (
+          (
+            p.origin IN ('origin:ai-drafted-pasted', 'origin:external-pasted')
+            OR (
+              p.engram_id IS NULL
+              AND (lower(e.tags_json) LIKE '%"origin:ai-drafted-pasted"%' OR lower(e.tags_json) LIKE '%"origin:external-pasted"%')
+            )
+          )
+          AND (p.human_delta IS NULL OR trim(p.human_delta) = '')
+        )
+    `;
+    const expectedHuman = countOf(`SELECT COUNT(*) AS c ${expectedHumanSql}`);
     const actualHuman = countOf("SELECT COUNT(*) AS c FROM fts_human");
     const expectedAi = countOf(
       "SELECT COUNT(*) AS c FROM engrams WHERE author_role = 'ai' AND private = 0 AND redacted = 0 AND content IS NOT NULL",
@@ -488,10 +589,9 @@ export class CortexIndex {
         this.db.exec("DELETE FROM fts_human;");
         this.db.exec(`
           INSERT INTO fts_human (engram_id, title, content, tags)
-          SELECT e.engram_id, e.title, e.content,
+          SELECT e.engram_id, e.title, COALESCE(NULLIF(p.human_delta, ''), e.content),
             COALESCE((SELECT group_concat(value, ' ') FROM json_each(e.tags_json)), '')
-          FROM engrams e
-          WHERE e.author_role = 'self' AND e.private = 0 AND e.redacted = 0 AND e.content IS NOT NULL
+          ${expectedHumanSql}
         `);
       }
       if (actualAi !== expectedAi) {
@@ -547,15 +647,26 @@ export class CortexIndex {
     if (!pNames.has("decided_at")) {
       this.db.exec("ALTER TABLE proposals ADD COLUMN decided_at TEXT;");
     }
+    if (!pNames.has("person_said")) {
+      this.db.exec("ALTER TABLE proposals ADD COLUMN person_said TEXT;");
+    }
+
+    const aCols = this.db.prepare("PRAGMA table_info(agent_audit)").all() as Array<Record<string, unknown>>;
+    const aNames = new Set(aCols.map((c) => String(c.name)));
+    if (!aNames.has("destination_status")) {
+      this.db.exec("ALTER TABLE agent_audit ADD COLUMN destination_status TEXT NOT NULL DEFAULT 'local';");
+    }
   }
 
   exportState(): IndexState {
     const settings = this.db.prepare("SELECT key, value FROM settings").all() as Array<Record<string, unknown>>;
+    const meta = this.db.prepare("SELECT key, value FROM meta").all() as Array<Record<string, unknown>>;
     return {
       folios: this.listFolios(),
       proposals: this.listProposals(),
       audit: this.listAudit(Number.MAX_SAFE_INTEGER).reverse().map(({ id: _id, ...entry }) => entry),
       settings: Object.fromEntries(settings.map((r) => [String(r.key), String(r.value)])),
+      meta: Object.fromEntries(meta.map((r) => [String(r.key), String(r.value)])),
       bonds: this.db.prepare("SELECT a, b, weight, used_at FROM bonds").all() as unknown as NonNullable<IndexState["bonds"]>,
     };
   }
@@ -566,8 +677,33 @@ export class CortexIndex {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       const next = state ?? this.exportState();
-      this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM fts_human; DELETE FROM fts_ai; DELETE FROM synapses;");
+      // H-4: Snapshot provenance for incoming non-private/non-redacted engrams before wiping tables,
+      // so rebuild() never drops origin:ai-drafted-pasted blocking or re-contaminates fts_human.
+      const incomingVisibleIds = new Set(
+        engrams.filter((e) => !e.private && !e.redacted).map((e) => e.engram_id),
+      );
+      const savedProvRows = this.db
+        .prepare("SELECT * FROM engram_provenance")
+        .all() as Array<Record<string, unknown>>;
+      const preservedProvenance: ProvenanceRecord[] = [];
+      for (const r of savedProvRows) {
+        const id = String(r.engram_id);
+        if (!incomingVisibleIds.has(id)) continue;
+        preservedProvenance.push({
+          engram_id: id,
+          origin: String(r.origin) as ProvenanceRecord["origin"],
+          prompt_lineage_id: r.prompt_lineage_id ? String(r.prompt_lineage_id) : null,
+          canonical_origin_id: r.canonical_origin_id ? String(r.canonical_origin_id) : null,
+          human_delta: r.human_delta ? String(r.human_delta) : null,
+          pasted_mixed_override: Boolean(r.pasted_mixed_override),
+          boost_multiplier: Number(r.boost_multiplier ?? 1.0),
+          updated_at: String(r.updated_at),
+        });
+      }
+
+      this.db.exec("DELETE FROM engrams; DELETE FROM engrams_fts; DELETE FROM fts_human; DELETE FROM fts_ai; DELETE FROM fts_human_delta; DELETE FROM engram_provenance; DELETE FROM engram_shingles; DELETE FROM synapses;");
       for (const e of engrams) this.indexEngram(e);
+      for (const prov of preservedProvenance) this.upsertProvenance(prov);
       this.db.exec("DELETE FROM embeddings WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
       this.db.exec("DELETE FROM engram_vectors WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 AND lower(tags_json) NOT LIKE '%\"layer:tool\"%');");
       this.db.exec("DELETE FROM sync_meta WHERE engram_id NOT IN (SELECT engram_id FROM engrams WHERE private = 0 AND redacted = 0 AND is_system_readme = 0);");
@@ -575,10 +711,11 @@ export class CortexIndex {
       // Folios last: indexing their project's records marks them stale.
       for (const f of next.folios) this.saveFolio(f);
       if (state) {
-        this.db.exec("DELETE FROM proposals; DELETE FROM agent_audit; DELETE FROM settings;");
+        this.db.exec("DELETE FROM proposals; DELETE FROM agent_audit; DELETE FROM settings; DELETE FROM meta;");
         for (const p of state.proposals) this.saveProposal(p);
         for (const a of state.audit) this.logAudit(a);
         for (const [k, v] of Object.entries(state.settings)) this.setSetting(k, v);
+        for (const [k, v] of Object.entries(state.meta ?? {})) this.setMeta(k, v);
         this.db.exec("DELETE FROM bonds;");
         const bond = this.db.prepare("INSERT OR REPLACE INTO bonds (a, b, weight, used_at) VALUES (?, ?, ?, ?)");
         for (const b of state.bonds ?? []) bond.run(b.a, b.b, b.weight, b.used_at);
@@ -598,14 +735,16 @@ export class CortexIndex {
   indexEngram(engram: Engram): void {
     const known = this.stmtExistsEngram.get(engram.engram_id);
     const content = engram.redacted ? null : engram.content;
-    const isSystemReadme = hasSystemReadmeTag(engram.tags) || hasSystemReadmeFrontmatter(content);
+    const trimmedTags = engram.tags.map((t) => t.trim()).filter(Boolean);
+    const trimmedSourceApp = typeof engram.source_app === "string" ? engram.source_app.trim() : (engram.source_app ?? null);
+    const isSystemReadme = hasSystemReadmeTag(trimmedTags) || hasSystemReadmeFrontmatter(content);
     this.stmtUpsertEngram.run(
       engram.engram_id,
       engram.created_at,
       engram.author_role,
       engram.shelf ?? "kept",
       engram.source_platform,
-      engram.source_app ?? null,
+      trimmedSourceApp,
       engram.source_conversation_id,
       engram.idempotency_key ?? null,
       engram.title,
@@ -614,7 +753,7 @@ export class CortexIndex {
       engram.private ? 1 : 0,
       engram.pasted_mixed ? 1 : 0,
       engram.word_count,
-      JSON.stringify(engram.tags),
+      JSON.stringify(trimmedTags),
       engram.project_slug,
       engram.version_of,
       engram.crypto.payload_hash,
@@ -623,7 +762,11 @@ export class CortexIndex {
     );
 
     // Keep FTS5 and vector/sync_meta caches strictly free of redacted, private, layer:tool, or system_readme payloads.
-    const isTool = engram.tags.some((t) => t.toLowerCase() === "layer:tool");
+    const isTool = trimmedTags.some((t) => t.toLowerCase() === "layer:tool");
+    const isPastedOriginTag = trimmedTags.some((t) => {
+      const low = t.toLowerCase();
+      return low === "origin:ai-drafted-pasted" || low === "origin:external-pasted";
+    });
     if (engram.redacted || engram.private || isTool || isSystemReadme) {
       this.db.prepare("DELETE FROM engram_vectors WHERE engram_id = ?").run(engram.engram_id);
       this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engram.engram_id);
@@ -637,9 +780,9 @@ export class CortexIndex {
       this.stmtDelFtsAi.run(engram.engram_id);
     }
     if (!engram.redacted && !engram.private && engram.content !== null) {
-      const tagStr = engram.tags.join(" ");
+      const tagStr = trimmedTags.join(" ");
       this.stmtInsFts.run(engram.engram_id, engram.title, engram.content, tagStr);
-      if (engram.author_role === "self") {
+      if (engram.author_role === "self" && !isPastedOriginTag) {
         this.stmtInsFtsHuman.run(engram.engram_id, engram.title, engram.content, tagStr);
       } else if (engram.author_role === "ai") {
         this.stmtInsFtsAi.run(engram.engram_id, engram.title, engram.content, tagStr);
@@ -682,6 +825,9 @@ export class CortexIndex {
     this.stmtDelFts.run(engramId);
     this.stmtDelFtsHuman.run(engramId);
     this.stmtDelFtsAi.run(engramId);
+    this.db.prepare("DELETE FROM fts_human_delta WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM engram_provenance WHERE engram_id = ?").run(engramId);
+    this.db.prepare("DELETE FROM engram_shingles WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM embeddings WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM engram_vectors WHERE engram_id = ?").run(engramId);
     this.db.prepare("DELETE FROM sync_meta WHERE engram_id = ?").run(engramId);
@@ -751,14 +897,26 @@ export class CortexIndex {
         String(row.content),
         tagStr,
       );
+      const prov = this.getProvenance(engramId);
       if (row.author_role === "self") {
         this.db.prepare("DELETE FROM fts_human WHERE engram_id = ?").run(engramId);
-        this.db.prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
-          engramId,
-          String(row.title),
-          String(row.content),
-          tagStr,
-        );
+        if (prov?.human_delta && prov.human_delta.trim().length > 0) {
+          this.db.prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+            engramId,
+            String(row.title),
+            prov.human_delta,
+            tagStr,
+          );
+        } else if (prov?.origin === "origin:ai-drafted-pasted" || prov?.origin === "origin:external-pasted") {
+          // Keep pasted AI/external text out of fts_human
+        } else {
+          this.db.prepare("INSERT INTO fts_human (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
+            engramId,
+            String(row.title),
+            String(row.content),
+            tagStr,
+          );
+        }
       } else if (row.author_role === "ai") {
         this.db.prepare("DELETE FROM fts_ai WHERE engram_id = ?").run(engramId);
         this.db.prepare("INSERT INTO fts_ai (engram_id, title, content, tags) VALUES (?, ?, ?, ?)").run(
@@ -849,8 +1007,10 @@ export class CortexIndex {
     }));
   }
 
-  /** Fast O(1) lookup for citation verification and guardrail role checks (includes private/redacted flags). */
-  getCitationMeta(engramId: string): Pick<Engram, "engram_id" | "author_role" | "private" | "redacted"> | null {
+  /** Fast O(1) lookup for citation verification and guardrail role checks (includes private/redacted/tags/provenance flags). */
+  getCitationMeta(
+    engramId: string,
+  ): (Pick<Engram, "engram_id" | "author_role" | "private" | "redacted"> & { origin?: string | null; pasted_mixed_override?: boolean; tags?: string[] }) | null {
     const row = this.stmtGetCitationMeta.get(engramId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
@@ -858,16 +1018,221 @@ export class CortexIndex {
       author_role: row.author_role as AuthorRole,
       private: Boolean(row.private),
       redacted: Boolean(row.redacted),
+      tags: JSON.parse(String(row.tags_json ?? "[]")) as string[],
+      origin: row.origin ? String(row.origin) : null,
+      pasted_mixed_override: Boolean(row.pasted_mixed_override),
     };
   }
 
-  /** Returns non-private, non-redacted Engrams with zero synapses (orphans). */
+  // --- Provenance & Shingles ---
+  clearProvenanceTables(): void {
+    this.db.exec("DELETE FROM engram_shingles; DELETE FROM engram_provenance; DELETE FROM fts_human_delta;");
+    this.invalidateCaches();
+  }
+
+  insertEngramShingles(engramId: string, authorRole: AuthorRole, createdAt: string, shingles: readonly ShingleRow[]): void {
+    if (shingles.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO engram_shingles (shingle_hash, engram_id, author_role, created_at, n)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    this.withTransaction(() => {
+      for (const s of shingles) {
+        stmt.run(s.shingle_hash, engramId, authorRole, createdAt, s.n);
+      }
+    });
+  }
+
+  findPriorEngramIdsByShingles(hashes: readonly string[], _createdAt: string, excludeId: string): string[] {
+    if (hashes.length === 0) return [];
+    const seen = new Set<string>();
+    const chunkSize = 200;
+    for (let i = 0; i < hashes.length; i += chunkSize) {
+      const slice = hashes.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => "?").join(", ");
+      // Filter strictly by epoch ms inside classifyProvenance() so timezone offsets (+08:00 vs Z) are never dropped.
+      const rows = this.db
+        .prepare(`
+          SELECT DISTINCT engram_id
+          FROM engram_shingles
+          WHERE shingle_hash IN (${placeholders})
+            AND engram_id != ?
+        `)
+        .all(...slice, excludeId) as Array<{ engram_id?: string }>;
+      for (const r of rows) {
+        if (r.engram_id) seen.add(String(r.engram_id));
+      }
+    }
+    return [...seen];
+  }
+
+  loadPriorCandidateMeta(engramIds: readonly string[]): PriorCandidateMeta[] {
+    if (engramIds.length === 0) return [];
+    const out: PriorCandidateMeta[] = [];
+    const chunkSize = 200;
+    for (let i = 0; i < engramIds.length; i += chunkSize) {
+      const slice = engramIds.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`
+          SELECT
+            e.engram_id, e.author_role, e.created_at, COALESCE(e.content, '') AS content,
+            p.origin, p.canonical_origin_id
+          FROM engrams e
+          LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+          WHERE e.engram_id IN (${placeholders}) AND e.private = 0 AND e.redacted = 0
+        `)
+        .all(...slice) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        out.push({
+          engram_id: String(r.engram_id),
+          author_role: r.author_role as AuthorRole,
+          created_at: String(r.created_at),
+          content: String(r.content ?? ""),
+          origin: r.origin ? (String(r.origin) as PriorCandidateMeta["origin"]) : null,
+          canonical_origin_id: r.canonical_origin_id ? String(r.canonical_origin_id) : null,
+          shingle_count_5: 0,
+          shingle_count_7: 0,
+        });
+      }
+    }
+    return out;
+  }
+
+  upsertProvenance(record: ProvenanceRecord): void {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO engram_provenance (
+          engram_id, origin, prompt_lineage_id, canonical_origin_id,
+          human_delta, pasted_mixed_override, boost_multiplier, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        record.engram_id,
+        record.origin,
+        record.prompt_lineage_id,
+        record.canonical_origin_id,
+        record.human_delta,
+        record.pasted_mixed_override ? 1 : 0,
+        record.boost_multiplier,
+        record.updated_at,
+      );
+
+    // Sync human_delta into fts_human_delta and keep fts_human epistemically pure
+    this.db.prepare("DELETE FROM fts_human_delta WHERE engram_id = ?").run(record.engram_id);
+    const meta = this.db
+      .prepare("SELECT title, content, tags_json, author_role, private, redacted FROM engrams WHERE engram_id = ?")
+      .get(record.engram_id) as Record<string, unknown> | undefined;
+
+    if (meta && !meta.private && !meta.redacted) {
+      const tags = JSON.parse(String(meta.tags_json ?? "[]")) as string[];
+      const tagStr = [...new Set([...tags, record.origin])].join(" ");
+      if (record.human_delta && record.human_delta.trim().length > 0) {
+        this.db.prepare("INSERT INTO fts_human_delta (engram_id, human_delta) VALUES (?, ?)").run(
+          record.engram_id,
+          record.human_delta,
+        );
+        if (meta.author_role === "self") {
+          this.stmtDelFtsHuman.run(record.engram_id);
+          this.stmtInsFtsHuman.run(record.engram_id, String(meta.title), record.human_delta, tagStr);
+        }
+      } else if (record.origin === "origin:ai-drafted-pasted" || record.origin === "origin:external-pasted") {
+        this.stmtDelFtsHuman.run(record.engram_id);
+      } else if (meta.author_role === "self" && meta.content !== null) {
+        this.stmtDelFtsHuman.run(record.engram_id);
+        this.stmtInsFtsHuman.run(record.engram_id, String(meta.title), String(meta.content), tagStr);
+      }
+    }
+    this.invalidateCaches();
+  }
+
+  getProvenance(engramId: string): ProvenanceRecord | null {
+    const r = this.db
+      .prepare("SELECT * FROM engram_provenance WHERE engram_id = ?")
+      .get(engramId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      engram_id: String(r.engram_id),
+      origin: String(r.origin) as ProvenanceRecord["origin"],
+      prompt_lineage_id: r.prompt_lineage_id ? String(r.prompt_lineage_id) : null,
+      canonical_origin_id: r.canonical_origin_id ? String(r.canonical_origin_id) : null,
+      human_delta: r.human_delta ? String(r.human_delta) : null,
+      pasted_mixed_override: Boolean(r.pasted_mixed_override),
+      boost_multiplier: Number(r.boost_multiplier ?? 1.0),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  listAllPublicEngramsChronological(): Array<{
+    engram_id: string;
+    author_role: AuthorRole;
+    created_at: string;
+    content: string | null;
+    tags: string[];
+  }> {
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id, author_role, created_at, content, tags_json
+        FROM engrams
+        WHERE private = 0 AND redacted = 0 AND is_system_readme = 0
+        ORDER BY created_at ASC, engram_id ASC
+      `)
+      .all() as Array<Record<string, unknown>>;
+    return rows
+      .map((r) => ({
+        engram_id: String(r.engram_id),
+        author_role: r.author_role as AuthorRole,
+        created_at: String(r.created_at),
+        content: r.content !== null ? String(r.content) : null,
+        tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+      }))
+      .sort((a, b) => {
+        const ta = Date.parse(a.created_at);
+        const tb = Date.parse(b.created_at);
+        if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb;
+        return a.engram_id.localeCompare(b.engram_id);
+      });
+  }
+
+  listSyntheticCandidateEngrams(): Array<{
+    engram_id: string;
+    private: boolean;
+    redacted: boolean;
+    tags: string[];
+  }> {
+    // Strictly match proven synthetic smoke-test markers; never touch legitimate memory_save or human notes mentioning test words.
+    const rows = this.db
+      .prepare(`
+        SELECT engram_id, private, redacted, tags_json
+        FROM engrams
+        WHERE (lower(COALESCE(source_app, '')) = 'astral-router' AND source_conversation_id LIKE 'router\\_%' ESCAPE '\\')
+           OR (lower(COALESCE(source_app, '')) = 'astral-router' AND lower(COALESCE(content, '')) LIKE '%zorbflux gaskets%')
+           OR lower(tags_json) LIKE '%"synthetic:test"%'
+        ORDER BY created_at ASC, engram_id ASC
+      `)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      private: Boolean(r.private),
+      redacted: Boolean(r.redacted),
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+    }));
+  }
+
+  /** Returns non-private, non-redacted personal Engrams with zero synapses (orphans). */
   listOrphanEngrams(limit = 50): Array<{ engram_id: string; title: string; author_role: AuthorRole; created_at: string; project_slug: string | null }> {
     const rows = this.db
       .prepare(`
         SELECT e.engram_id, e.title, e.author_role, e.created_at, e.project_slug
         FROM engrams e
-        WHERE e.private = 0 AND e.redacted = 0 AND e.shelf = 'kept'
+        LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+        WHERE e.private = 0
+          AND e.redacted = 0
+          AND e.shelf = 'kept'
+          AND e.is_system_readme = 0
+          AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}
+          AND ${PERSONAL_EXCLUDE_TAGS_SQL("e")}
+          AND (p.engram_id IS NULL OR (p.pasted_mixed_override = 0 AND p.origin NOT IN ('origin:ai-drafted-pasted', 'origin:external-pasted')))
           AND NOT EXISTS (
             SELECT 1 FROM synapses s WHERE s.source_id = e.engram_id OR s.target_id = e.engram_id
           )
@@ -902,20 +1267,56 @@ export class CortexIndex {
     }));
   }
 
-  /** Returns recent non-private, non-redacted `self` Engrams. */
+  /** Returns recent genuine human `self` Engrams (strictly excluding AI-ops, pasted AI, and synthetic test rows). */
   listRecentSelfEngrams(limit = 20): Array<{ engram_id: string; title: string; created_at: string; project_slug: string | null; tags: string[] }> {
     const rows = this.db
       .prepare(`
-        SELECT engram_id, title, created_at, project_slug, tags_json
-        FROM engrams
-        WHERE author_role = 'self' AND private = 0 AND redacted = 0
-        ORDER BY created_at DESC
+        SELECT e.engram_id, e.title, e.created_at, e.project_slug, e.tags_json
+        FROM engrams e
+        LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+        WHERE e.author_role = 'self'
+          AND e.private = 0
+          AND e.redacted = 0
+          AND e.is_system_readme = 0
+          AND ${EXCLUDE_SYS_README_TAGS_SQL("e")}
+          AND ${PERSONAL_EXCLUDE_TAGS_SQL("e")}
+          AND (
+            (p.engram_id IS NULL AND e.pasted_mixed = 0)
+            OR (p.origin = 'origin:own' AND p.pasted_mixed_override = 0)
+            OR (p.origin = 'origin:own-reused' AND p.pasted_mixed_override = 0 AND e.pasted_mixed = 0)
+          )
+        ORDER BY e.created_at DESC
         LIMIT ?
       `)
       .all(limit) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       engram_id: String(r.engram_id),
       title: String(r.title),
+      created_at: String(r.created_at),
+      project_slug: r.project_slug ? String(r.project_slug) : null,
+      tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
+    }));
+  }
+
+  /** Returns recent non-private, non-redacted AI-ops Engrams (ai-session, tool, subagent, system-event, astral-router, synthetic:test). */
+  listRecentAiOpsEngrams(
+    limit = 20,
+  ): Array<{ engram_id: string; title: string; author_role: AuthorRole; created_at: string; project_slug: string | null; tags: string[] }> {
+    const rows = this.db
+      .prepare(`
+        SELECT e.engram_id, e.title, e.author_role, e.created_at, e.project_slug, e.tags_json
+        FROM engrams e
+        WHERE e.private = 0
+          AND e.redacted = 0
+          AND ${AI_OPS_MATCH_SQL("e")}
+        ORDER BY e.created_at DESC
+        LIMIT ?
+      `)
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      engram_id: String(r.engram_id),
+      title: String(r.title),
+      author_role: r.author_role as AuthorRole,
       created_at: String(r.created_at),
       project_slug: r.project_slug ? String(r.project_slug) : null,
       tags: JSON.parse(String(r.tags_json ?? "[]")) as string[],
@@ -956,8 +1357,23 @@ export class CortexIndex {
       .join(" OR ");
     if (!safeQuery) return [];
 
+    const scope: SearchScope = q.scope ?? "all";
     const conditions = ["e.private = 0", "e.redacted = 0"];
-    const params: Array<string | number> = [safeQuery];
+    const params: Array<string | number> = [safeQuery, safeQuery];
+
+    if (scope === "personal") {
+      conditions.push("e.shelf = 'kept'");
+      conditions.push("e.author_role = 'self'");
+      conditions.push("e.is_system_readme = 0");
+      conditions.push(EXCLUDE_SYS_README_TAGS_SQL("e"));
+      conditions.push(PERSONAL_SCOPE_EXCLUDE_SQL("e"));
+      conditions.push("(p.engram_id IS NULL OR p.origin IN ('origin:own', 'origin:own-reused') OR (p.human_delta IS NOT NULL AND trim(p.human_delta) != ''))");
+      conditions.push("(p.engram_id IS NOT NULL OR (lower(e.tags_json) NOT LIKE '%\"origin:ai-drafted-pasted\"%' AND lower(e.tags_json) NOT LIKE '%\"origin:external-pasted\"%'))");
+      // P1-3: For hybrid/external-pasted rows, require the match to come from fts_human_delta (never the pasted AI/external body).
+      conditions.push("(p.origin IS NULL OR p.origin NOT IN ('origin:external-pasted', 'origin:human-edited-ai') OR bm.from_delta = 1)");
+    } else if (scope === "ai-ops") {
+      conditions.push(AI_OPS_MATCH_SQL("e"));
+    }
 
     if (q.author_role) {
       conditions.push("e.author_role = ?");
@@ -979,14 +1395,16 @@ export class CortexIndex {
       conditions.push("e.tags_json LIKE ?");
       params.push(`%"${q.tag.replace(/[%_"]/g, "")}"%`);
     }
-    if (!q.include_tools && q.author_role !== "other") {
+    if (scope !== "ai-ops" && !q.include_tools && q.author_role !== "other") {
+      conditions.push("e.tags_json NOT LIKE '%\"layer:tool\"%'");
+    } else if (scope === "ai-ops" && q.include_tools === false) {
       conditions.push("e.tags_json NOT LIKE '%\"layer:tool\"%'");
     }
     if (q.include_subagents === false) {
       conditions.push("e.tags_json NOT LIKE '%\"layer:subagent\"%'");
     }
     const includeSys = q.include_system_readmes === true;
-    if (!includeSys) {
+    if (!includeSys && scope !== "ai-ops") {
       conditions.push("e.is_system_readme = 0");
       conditions.push(EXCLUDE_SYS_README_TAGS_SQL("e"));
     }
@@ -1000,12 +1418,29 @@ export class CortexIndex {
     }
 
     const snippetLen = q.mode === "full" ? 240 : 160;
-    params.push(limit);
+    const fetchLimit = Math.min(Math.max(limit * 3, limit + 20), 300);
+    params.push(fetchLimit);
 
-    // SQLite bm25() returns negative scores (more negative = better match).
-    // Multiply by -1 to get positive relevance, weighting title=5.0, content=1.0, tags=2.0,
-    // and boost author_role='self' (when pasted_mixed=0) by 1.3x.
+    // Provenance-aware BM25 ranking:
+    // - origin:own retains 1.3x boost even when word_count > 500
+    // - origin:ai-drafted-pasted / origin:external-pasted drop to 0.9x
+    // - origin:own-reused / origin:human-edited-ai use 1.0x
+    // - Also matches extracted human_delta via fts_human_delta.
     const sql = `
+      WITH matched AS (
+        SELECT engram_id, (-bm25(engrams_fts, 0.0, 5.0, 1.0, 2.0)) AS rel, 0 AS from_delta
+        FROM engrams_fts
+        WHERE engrams_fts MATCH ?
+        UNION ALL
+        SELECT engram_id, (-bm25(fts_human_delta, 0.0, 2.5)) AS rel, 1 AS from_delta
+        FROM fts_human_delta
+        WHERE fts_human_delta MATCH ?
+      ),
+      best_match AS (
+        SELECT engram_id, MAX(rel) AS rel, MAX(from_delta) AS from_delta
+        FROM matched
+        GROUP BY engram_id
+      )
       SELECT
         e.engram_id,
         e.title,
@@ -1017,19 +1452,28 @@ export class CortexIndex {
         e.created_at,
         e.project_slug,
         e.pasted_mixed,
-        (-bm25(engrams_fts, 0.0, 5.0, 1.0, 2.0) + 1.0) *
-          CASE WHEN e.author_role = 'self' AND e.pasted_mixed = 0 THEN 1.3 ELSE 1.0 END *
+        p.origin,
+        p.prompt_lineage_id,
+        p.canonical_origin_id,
+        p.human_delta,
+        (bm.rel + 1.0) *
+          CASE
+            WHEN p.origin = 'origin:own' THEN COALESCE(p.boost_multiplier, 1.3)
+            WHEN p.origin IS NOT NULL THEN COALESCE(p.boost_multiplier, 1.0)
+            WHEN e.author_role = 'self' AND e.pasted_mixed = 0 THEN 1.3
+            ELSE 1.0
+          END *
           CASE WHEN e.shelf = 'kept' THEN 1.15 ELSE 1.0 END AS score
-      FROM engrams_fts
-      JOIN engrams e ON e.engram_id = engrams_fts.engram_id
-      WHERE engrams_fts MATCH ?
-        AND ${conditions.join(" AND ")}
+      FROM best_match bm
+      JOIN engrams e ON e.engram_id = bm.engram_id
+      LEFT JOIN engram_provenance p ON p.engram_id = e.engram_id
+      WHERE ${conditions.join(" AND ")}
       ORDER BY score DESC, e.created_at DESC
       LIMIT ?
     `;
 
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-    const hits = rows.map((r) => ({
+    const rawHits = rows.map((r) => ({
       engram_id: String(r.engram_id),
       title: String(r.title),
       snippet: String(r.snippet),
@@ -1041,7 +1485,61 @@ export class CortexIndex {
       project_slug: r.project_slug ? String(r.project_slug) : null,
       pasted_mixed: Boolean(r.pasted_mixed),
       score: Number(r.score),
+      origin: r.origin ? String(r.origin) : null,
+      prompt_lineage_id: r.prompt_lineage_id ? String(r.prompt_lineage_id) : null,
+      canonical_origin_id: r.canonical_origin_id ? String(r.canonical_origin_id) : null,
+      human_delta: r.human_delta ? String(r.human_delta) : null,
     }));
+
+    // Collapse duplicate prompt_lineage_id hits into 1 canonical hit + reused_count
+    const lineageGroups = new Map<string, typeof rawHits>();
+    const standalone: typeof rawHits = [];
+    for (const h of rawHits) {
+      if (h.prompt_lineage_id) {
+        let arr = lineageGroups.get(h.prompt_lineage_id);
+        if (!arr) {
+          arr = [];
+          lineageGroups.set(h.prompt_lineage_id, arr);
+        }
+        arr.push(h);
+      } else {
+        standalone.push(h);
+      }
+    }
+
+    const collapsed: SearchHit[] = [];
+    for (const [lineageId, group] of lineageGroups) {
+      // P2-3: Prefer origin:human-edited-ai over origin:ai-drafted-pasted so human_delta isn't hidden,
+      // and always prefer canonical original for origin:own lineages.
+      const canonical =
+        group.find((g) => g.origin === "origin:own" && g.engram_id === g.canonical_origin_id) ??
+        group.find((g) => g.origin === "origin:human-edited-ai") ??
+        group.find((g) => g.engram_id === g.canonical_origin_id) ??
+        group.slice().sort((a, b) => b.score - a.score || (a.created_at < b.created_at ? -1 : 1))[0]!;
+      const countRow = this.db
+        .prepare(`
+          SELECT COUNT(*) AS c
+          FROM engram_provenance p
+          JOIN engrams e ON e.engram_id = p.engram_id
+          WHERE p.prompt_lineage_id = ? AND e.private = 0 AND e.redacted = 0 AND e.is_system_readme = 0
+        `)
+        .get(lineageId) as { c?: number } | undefined;
+      const totalInDb = Math.max(group.length, Number(countRow?.c ?? group.length));
+      const { canonical_origin_id: _c, ...rest } = canonical;
+      collapsed.push({
+        ...rest,
+        reused_count: Math.max(0, totalInDb - 1),
+      });
+    }
+    for (const s of standalone) {
+      const { canonical_origin_id: _c, ...rest } = s;
+      collapsed.push({ ...rest, reused_count: 0 });
+    }
+
+    const hits = collapsed
+      .sort((a, b) => b.score - a.score || (b.created_at < a.created_at ? -1 : 1))
+      .slice(0, limit);
+
     if (this.searchCache.size >= SEARCH_CACHE_MAX) {
       const oldest = this.searchCache.keys().next().value;
       if (oldest !== undefined) this.searchCache.delete(oldest);
@@ -1637,9 +2135,12 @@ export class CortexIndex {
           SUM(CASE WHEN shelf = 'kept' THEN 1 ELSE 0 END) AS kept,
           SUM(CASE WHEN shelf = 'saved' THEN 1 ELSE 0 END) AS saved,
           SUM(CASE WHEN shelf = 'kept' AND (
-            tags_json LIKE '%"layer:ai-session"%' OR
-            tags_json LIKE '%"layer:tool"%' OR
-            tags_json LIKE '%"layer:subagent"%'
+            lower(tags_json) LIKE '%"layer:ai-session"%' OR
+            lower(tags_json) LIKE '%"layer:tool"%' OR
+            lower(tags_json) LIKE '%"layer:subagent"%' OR
+            lower(tags_json) LIKE '%"layer:system-event"%' OR
+            lower(tags_json) LIKE '%"synthetic:test"%' OR
+            lower(tags_json) LIKE '%"source:astral-router"%'
           ) THEN 1 ELSE 0 END) AS leaks
         FROM engrams
       `)
@@ -1881,7 +2382,7 @@ export class CortexIndex {
     const params: Array<string | number> = shelf === "all" ? [limit] : [shelf, limit];
     const rows = this.db
       .prepare(`
-        SELECT engram_id, title, author_role, created_at, project_slug
+        SELECT engram_id, title, author_role, created_at, project_slug, tags_json
         FROM engrams
         WHERE private = 0 AND redacted = 0 AND is_system_readme = 0 ${shelfClause}
         ORDER BY created_at ASC
@@ -1890,21 +2391,11 @@ export class CortexIndex {
       .all(...params) as Array<Record<string, unknown>>;
 
     const idSet = new Set(rows.map((r) => String(r.engram_id)));
-    const nodes: GraphNode[] = rows.map((r, idx) => ({
-      engram_id: String(r.engram_id),
-      title: String(r.title),
-      author_role: r.author_role as AuthorRole,
-      created_at: String(r.created_at),
-      project_slug: r.project_slug ? String(r.project_slug) : null,
-      spine_order: idx,
-      branch_depth: r.author_role === "self" ? 0 : 1,
-    }));
-
     const edgeRows = this.db
       .prepare("SELECT source_id, target_id, relation, weight FROM synapses")
       .all() as Array<Record<string, unknown>>;
 
-    const edges: GraphEdge[] = edgeRows
+    const filteredEdges = edgeRows
       .filter((e) => idSet.has(String(e.source_id)) && idSet.has(String(e.target_id)))
       .map((e) => ({
         source_id: String(e.source_id),
@@ -1912,6 +2403,45 @@ export class CortexIndex {
         relation: e.relation as SynapseRelation,
         weight: Number(e.weight),
       }));
+
+    const nodeIds = rows.map((r) => String(r.engram_id));
+    const flowMap = computeNodeFlowMap(nodeIds, filteredEdges);
+    const regionById = new Map<string, string>();
+    const nowMs = Date.now();
+
+    const nodes: GraphNode[] = rows.map((r, idx) => {
+      const id = String(r.engram_id);
+      const tags = JSON.parse(String(r.tags_json ?? "[]")) as string[];
+      const placement = assignBrainPlacement(id, { tags, title: String(r.title) });
+      regionById.set(id, placement.region);
+      const flow = flowMap.get(id) ?? 1;
+      return {
+        engram_id: id,
+        title: String(r.title),
+        author_role: r.author_role as AuthorRole,
+        created_at: String(r.created_at),
+        project_slug: r.project_slug ? String(r.project_slug) : null,
+        spine_order: idx,
+        branch_depth: r.author_role === "self" ? 0 : 1,
+        lobe: placement.lobe,
+        region: placement.region,
+        slot_index: placement.slot_index,
+        nerve: placement.nerve,
+        murray_flow: computeMurrayWeight(1.0, flow),
+        open_loop_bucket: classifyOpenLoopBucket(String(r.created_at), nowMs),
+      };
+    });
+
+    const edges: GraphEdge[] = filteredEdges.map((e) => {
+      const edgeFlow = Math.max(1, ((flowMap.get(e.source_id) ?? 1) + (flowMap.get(e.target_id) ?? 1)) / 2);
+      const srcRegion = regionById.get(e.source_id) ?? "reticular_formation";
+      const dstRegion = regionById.get(e.target_id) ?? "reticular_formation";
+      return {
+        ...e,
+        murray_flow: computeMurrayWeight(e.weight, edgeFlow),
+        tract_id: computeTractId(srcRegion, dstRegion),
+      };
+    });
 
     return {
       schema_version: "1.2.0",
@@ -1970,8 +2500,8 @@ export class CortexIndex {
   saveProposal(p: Proposal): void {
     this.db
       .prepare(`
-        INSERT OR REPLACE INTO proposals (proposal_id, client_id, action, status, created_at, decision_note, decided_at, payload_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO proposals (proposal_id, client_id, action, status, created_at, decision_note, decided_at, person_said, payload_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         p.proposal_id,
@@ -1981,6 +2511,7 @@ export class CortexIndex {
         p.created_at,
         p.decision_note ?? null,
         p.decided_at ?? null,
+        p.person_said ?? null,
         JSON.stringify(p.payload),
       );
   }
@@ -1996,6 +2527,7 @@ export class CortexIndex {
       created_at: String(r.created_at),
       decision_note: r.decision_note ? String(r.decision_note) : null,
       decided_at: r.decided_at ? String(r.decided_at) : null,
+      ...(r.person_said ? { person_said: String(r.person_said) } : {}),
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
     };
   }
@@ -2025,16 +2557,18 @@ export class CortexIndex {
       created_at: String(r.created_at),
       decision_note: r.decision_note ? String(r.decision_note) : null,
       decided_at: r.decided_at ? String(r.decided_at) : null,
+      ...(r.person_said ? { person_said: String(r.person_said) } : {}),
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
     }));
   }
 
   // --- Agent Audit ("Given to Agents") ---
   logAudit(entry: Omit<AuditEntry, "id">): void {
+    const destStatus: DestinationStatus = entry.destination_status ?? this.getClientDestinationStatus(entry.client_id);
     this.db
       .prepare(`
-        INSERT INTO agent_audit (timestamp, client_id, tier, tool_or_resource, allowed, reason, returned_ids_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO agent_audit (timestamp, client_id, tier, tool_or_resource, allowed, reason, returned_ids_json, destination_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         entry.timestamp,
@@ -2044,6 +2578,7 @@ export class CortexIndex {
         entry.allowed ? 1 : 0,
         entry.reason,
         JSON.stringify(entry.returned_ids),
+        destStatus,
       );
   }
 
@@ -2060,7 +2595,38 @@ export class CortexIndex {
       allowed: Boolean(r.allowed),
       reason: String(r.reason),
       returned_ids: JSON.parse(String(r.returned_ids_json)) as string[],
+      destination_status: (r.destination_status ? String(r.destination_status) : "local") as DestinationStatus,
     }));
+  }
+
+  // --- Meta table (Privacy Firewall & Destination Status) ---
+  getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as Record<string, unknown> | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, value);
+  }
+
+  getRedactNamesOnRead(): boolean {
+    return this.getMeta("redact_names_on_read") === "true";
+  }
+
+  setRedactNamesOnRead(enabled: boolean): void {
+    this.setMeta("redact_names_on_read", enabled ? "true" : "false");
+  }
+
+  getClientDestinationStatus(clientId: string): DestinationStatus {
+    const raw = this.getMeta(`dest_status:${clientId}`);
+    if (raw === null) return "local";
+    if (raw === "local" || raw === "approved" || raw === "needs_approval" || raw === "disabled") return raw;
+    // Fail closed when stored destination status is corrupt or unrecognized.
+    return "needs_approval";
+  }
+
+  setClientDestinationStatus(clientId: string, status: DestinationStatus): void {
+    this.setMeta(`dest_status:${clientId}`, status);
   }
 
   // --- Settings (Kill Switch & Client Permissions) ---

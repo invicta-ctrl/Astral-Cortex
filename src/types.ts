@@ -5,6 +5,8 @@ export type SourcePlatform = "chatgpt" | "claude" | "gemini" | "local" | "memori
 export type SynapseRelation = "authored" | "provenance" | "inferred";
 export type RouterMode = "auto" | "local" | "off";
 export type PermissionTier = "read" | "suggest" | "write";
+export type SearchScope = "personal" | "ai-ops" | "all";
+export type DestinationStatus = "local" | "approved" | "needs_approval" | "disabled";
 
 export type FolioIntent =
   | "decision"
@@ -127,6 +129,12 @@ export interface GraphNode {
   project_slug: string | null;
   spine_order: number;
   branch_depth: number;
+  lobe?: string;
+  region?: string;
+  slot_index?: number;
+  nerve?: string | null;
+  murray_flow?: number;
+  open_loop_bucket?: string;
 }
 
 export interface GraphEdge {
@@ -134,6 +142,8 @@ export interface GraphEdge {
   target_id: string;
   relation: SynapseRelation;
   weight: number;
+  murray_flow?: number;
+  tract_id?: string;
 }
 
 export interface Proposal {
@@ -144,6 +154,7 @@ export interface Proposal {
   created_at: string;
   decision_note?: string | null;
   decided_at?: string | null;
+  person_said?: string | null;
   payload: Record<string, unknown>;
 }
 
@@ -156,6 +167,7 @@ export interface AuditEntry {
   allowed: boolean;
   reason: string;
   returned_ids: string[];
+  destination_status?: DestinationStatus;
 }
 
 export interface SaveResearchInput {

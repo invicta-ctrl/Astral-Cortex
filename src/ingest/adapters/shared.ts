@@ -270,6 +270,21 @@ export function stripXmlEnvelopes(text: string): string {
   return stripBase64AndBinary(out).trim();
 }
 
+const SYSTEM_EVENT_ENVELOPE_RE =
+  /<(?:system-reminder|task-notification|agent-message|cross-session-message|relay)(?:\s[^>]*)?>/i;
+const SYSTEM_NOTIFICATION_MARKER_RE = /\[SYSTEM NOTIFICATION(?:\b[^\]]*\])/i;
+const SYSTEM_NOTIFICATION_OPEN_RE = /\[SYSTEM NOTIFICATION(?:\s*[:\]\-]|$)/i;
+
+/** Detects injected system/agent event envelopes (including mid-line or unclosed tags) in user-role lines. */
+export function isSystemEventEnvelope(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return (
+    SYSTEM_EVENT_ENVELOPE_RE.test(text) ||
+    SYSTEM_NOTIFICATION_MARKER_RE.test(text) ||
+    SYSTEM_NOTIFICATION_OPEN_RE.test(text)
+  );
+}
+
 export function isNoiseMessage(text: string | null | undefined): boolean {
   if (!text) return true;
   const trimmed = text.trim();

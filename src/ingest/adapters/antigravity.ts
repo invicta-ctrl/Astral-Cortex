@@ -7,6 +7,7 @@ import {
   deriveProjectSlug,
   formatToolSummary,
   isNoiseMessage,
+  isSystemEventEnvelope,
   stripBase64AndBinary,
   stripXmlEnvelopes,
   toIsoTimestamp,
@@ -147,13 +148,23 @@ export class AntigravityAdapter implements SessionAdapter {
         const rawContent = typeof obj.content === "string" ? obj.content : "";
         const cleaned = stripXmlEnvelopes(rawContent);
         if (!isNoiseMessage(cleaned)) {
-          turns.push({
-            turn_index: stepIndex,
-            author_role: "self",
-            content: cleaned,
-            occurred_at: occurredAt,
-            tags: ["layer:ai-session", accTag],
-          });
+          if (isSystemEventEnvelope(cleaned)) {
+            turns.push({
+              turn_index: stepIndex,
+              author_role: "other",
+              content: cleaned,
+              occurred_at: occurredAt,
+              tags: ["layer:system-event", accTag],
+            });
+          } else {
+            turns.push({
+              turn_index: stepIndex,
+              author_role: "self",
+              content: cleaned,
+              occurred_at: occurredAt,
+              tags: ["layer:ai-session", accTag],
+            });
+          }
         }
       } else if (recType === "PLANNER_RESPONSE") {
         // Strictly use content only; skip thinking

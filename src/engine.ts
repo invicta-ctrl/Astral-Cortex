@@ -14,6 +14,7 @@ import { makeProposalId } from "./ledger/ulid.js";
 import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult } from "./ledger/store.js";
 import { CortexIndex } from "./index/sqlite.js";
 import { scrubSecrets } from "./ingest/scrubber.js";
+import { classifyAndStoreSingleProvenance } from "./ingest/provenance.js";
 import { ingestOfficialExport, type ExportProvider, type IngestReport } from "./ingest/unpacker.js";
 import { capOtherContent, isNoiseMessage, normalizeTags, shortSessionTag, sourceTag } from "./ingest/adapters/shared.js";
 import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
@@ -68,13 +69,21 @@ export class CortexEngine {
     const types = [...new Set([...titleScrub.summary.types, ...bodyScrub.summary.types])].sort();
     const count = titleScrub.summary.secrets_scrubbed + bodyScrub.summary.secrets_scrubbed;
 
+    const normalizedSourceApp = typeof input.source_app === "string" ? input.source_app.trim() : input.source_app;
+    const normalizedTags = input.tags ? input.tags.map((t) => t.trim()).filter(Boolean) : undefined;
     const engram = this.ledger.append({
       ...input,
+      source_app: normalizedSourceApp,
+      ...(normalizedTags ? { tags: normalizedTags } : {}),
       title: titleScrub.scrubbed,
       content: bodyScrub.scrubbed,
       redaction_summary: { secrets_scrubbed: count, types },
     });
     this.index.indexEngram(engram);
+    // Live provenance classification & shingle indexing (skips private/redacted/system readmes).
+    if (!engram.private && !engram.redacted && (engram.author_role === "self" || engram.author_role === "ai")) {
+      classifyAndStoreSingleProvenance(this.index, engram);
+    }
     return engram;
   }
 
@@ -247,7 +256,18 @@ export class CortexEngine {
     ingested_ids: string[];
     skipped_duplicates: number;
     secrets_scrubbed: number;
+    skipped?: boolean;
   } {
+    if (process.env.ASTRAL_CORTEX_SKIP_INGEST === "1") {
+      return {
+        session_id: input.session_id,
+        shelf: "saved",
+        ingested_ids: [],
+        skipped_duplicates: 0,
+        secrets_scrubbed: 0,
+        skipped: true,
+      };
+    }
     const platform = input.source_platform ?? mapSourceAppToPlatform(input.source_app);
     const ingestedIds: string[] = [];
     let skippedDuplicates = 0;

@@ -50,12 +50,18 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest, hook
             return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: check.errors.join("; ") } };
           }
         }
+        const personSaid = typeof params.person_said === "string"
+          ? params.person_said
+          : typeof payload.person_said === "string"
+            ? payload.person_said
+            : undefined;
         const proposal: Proposal = {
           proposal_id: makeProposalId(),
           client_id: typeof params.client_id === "string" && params.client_id.trim() ? params.client_id.trim() : "owner-desktop-ipc",
           action,
           status: "pending",
           created_at: new Date().toISOString(),
+          ...(personSaid !== undefined ? { person_said: personSaid } : {}),
           payload,
         };
         engine.index.saveProposal(proposal);

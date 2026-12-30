@@ -23,6 +23,7 @@ import {
 import type { ExportProvider } from "./ingest/unpacker.js";
 import { runAudit } from "./ingest/audit.js";
 import { runGoldenEval } from "./ingest/eval-golden.js";
+import { backfillProvenance, tagSyntheticEngrams } from "./ingest/provenance.js";
 import { syncCortexCloud } from "./sync/cloud.js";
 import { generateDigests } from "./ingest/digest.js";
 import {
@@ -687,7 +688,21 @@ async function main(): Promise<void> {
       throw new Error(`Unknown jobs action: "${action}". Expected: status|run|download-models`);
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard`);
+    if (cmd === "tag-synthetic") {
+      const apply = args.includes("--apply");
+      const report = tagSyntheticEngrams(engine, { apply });
+      print(report);
+      return;
+    }
+
+    if (cmd === "backfill-provenance") {
+      const apply = args.includes("--apply");
+      const report = backfillProvenance(engine, { apply });
+      print(report);
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard, tag-synthetic, backfill-provenance`);
   } finally {
     engine.close();
   }

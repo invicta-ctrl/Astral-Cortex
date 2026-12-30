@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   AuthorRole,
   CortexConfig,
+  DestinationStatus,
+  Folio,
   FolioSection,
   IngestSessionInput,
   IpcCommand,
@@ -11,6 +13,7 @@ import type {
   PermissionTier,
   Proposal,
   SaveResearchInput,
+  SearchScope,
   ShelfFilter,
   SynapseRelation,
 } from "../types.js";
@@ -33,9 +36,139 @@ const TIER_RANK: Record<PermissionTier, number> = {
   write: 3,
 };
 
+const NAME_PART_RE = "(?:[A-Z][a-zA-Z'’-]{0,24})";
+const HONORIFIC_NAME_RE = new RegExp(
+  `\\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Sir|Madam)\\.?\\s+${NAME_PART_RE}(?:\\s+(?:De|La|Dela|Van|Von|Bin|Al|San|St\\.?)\\s+${NAME_PART_RE}|\\s+${NAME_PART_RE}){0,2}\\b`,
+  "g",
+);
+const PERSON_CONTEXT_RE = /\b((?:my\s+(?:friend|colleague|brother|sister|mom|dad|mother|father|wife|husband|partner|boss|manager|mentor|client)|talked\s+to|spoke\s+with|spoke\s+to|met\s+with|met|with|emailed|messaged|called|asked|told)\s+)([A-Z][a-zA-Z'’-]{1,24}(?:\s+(?:De|La|Dela|Van|Von)\s+[A-Z][a-zA-Z'’-]{1,24}|\s+[A-Z][a-zA-Z'’-]{1,24}){0,2})\b/g;
+const ALL_CAPS_NAME_RE = /\b([A-Z]{2,20}\s+[A-Z]{2,20})\b/g;
+const MULTI_PART_NAME_RE = /\b([A-Z][a-zA-Z'’-]{1,20}\s+(?:De\s+La|Dela|De|La|Van|Von)\s+[A-Z][a-zA-Z'’-]{1,20})\b/g;
+const TWO_WORD_NAME_RE = /\b([A-Z][a-z'’-]{1,20}\s+[A-Z][a-z'’-]{1,20})\b/g;
+
+const NON_PERSON_PAIRS = new Set([
+  "Astral Cortex", "Astral Core", "Astral Suite", "Astral Bridge", "Astral Router",
+  "Living Folio", "Living Folios", "Neural Spine", "Open Timestamps", "Google Drive",
+  "Cloudflare Workers", "Cloudflare Pages", "Visual Studio", "Claude Code", "Gemini Cli",
+  "New York", "San Francisco", "Los Angeles", "United States", "North America",
+  "South America", "Hong Kong", "Mac OS", "Windows PowerShell", "Node Js", "Type Script",
+  "Java Script", "Git Hub", "Pull Request", "Code Review", "System Event", "Murray Law",
+]);
+const NON_PERSON_WORDS = new Set([
+  "The", "This", "That", "These", "Those", "When", "Where", "What", "Which", "While",
+  "With", "From", "Into", "Over", "Under", "After", "Before", "About", "Above", "Below",
+  "January", "February", "March", "April", "May", "June", "July", "August", "September",
+  "October", "November", "December", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+  "Saturday", "Sunday", "Section", "Chapter", "Table", "Figure", "Step", "Phase", "Wave",
+  "Task", "Note", "Error", "Warning", "Info", "Debug", "SQLite", "JSON", "HTML", "HTTP",
+  "HTTPS", "UTF", "API", "CLI", "MCP", "IPC", "ONNX", "WAL", "FTS", "CPU", "GPU", "RAM",
+  "URL", "URI", "UUID", "SHA", "HMAC", "JWT", "PEM", "SSL", "TLS", "DNS", "SSH", "TCP",
+  "UDP", "SQL", "LLM", "HITL", "ADR", "README", "TODO", "FIXME", "NOTE", "DONE", "PASS",
+  "FAIL", "TRUE", "FALSE", "NULL", "NONE", "Astral", "Cortex", "Router", "Bridge",
+  "Memoria", "Claude", "Gemini", "ChatGPT", "Windows", "Linux", "Cloudflare", "System",
+  "Notification", "Architecture", "Design", "Summary", "Report", "Status", "Index",
+  "Schema", "Ledger", "Folio", "Spine", "Queue", "Batch", "Sync", "Audit", "Test",
+]);
+
+function isSafeNonPersonToken(match: string): boolean {
+  if (NON_PERSON_PAIRS.has(match)) return true;
+  const parts = match.split(/\s+/);
+  return parts.some((p) => {
+    const clean = p.replace(/[^A-Za-z]/g, "");
+    if (!clean) return true;
+    const titled = clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
+    return NON_PERSON_WORDS.has(clean) || NON_PERSON_WORDS.has(titled);
+  });
+}
+
+/** Deterministic proper-noun people name redactor (zero LLM, 0% GPU). */
+export function redactProperNames(text: string): string {
+  let out = text.replace(HONORIFIC_NAME_RE, "[REDACTED_NAME]");
+  out = out.replace(PERSON_CONTEXT_RE, (full: string, prefix: string, candidate: string) => {
+    if (isSafeNonPersonToken(candidate)) return full;
+    return `${prefix}[REDACTED_NAME]`;
+  });
+  out = out.replace(MULTI_PART_NAME_RE, (match: string) =>
+    NON_PERSON_PAIRS.has(match) ? match : "[REDACTED_NAME]",
+  );
+  out = out.replace(ALL_CAPS_NAME_RE, (match: string) =>
+    isSafeNonPersonToken(match) ? match : "[REDACTED_NAME]",
+  );
+  out = out.replace(TWO_WORD_NAME_RE, (match: string) =>
+    isSafeNonPersonToken(match) ? match : "[REDACTED_NAME]",
+  );
+  return out;
+}
+
+function redactFolio(folio: Folio): Folio {
+  return {
+    ...folio,
+    title: redactProperNames(folio.title),
+    sections: folio.sections.map((s) => ({
+      ...s,
+      heading: redactProperNames(s.heading),
+      lines: s.lines.map((l) => ({ ...l, text: redactProperNames(l.text) })),
+    })),
+  };
+}
+
+export interface ResolvedClientTier {
+  tier: PermissionTier;
+  degraded: boolean;
+  reason?: string;
+}
+
+/**
+ * Fail-closed client tier resolver.
+ * Downgrades unreadable/corrupt/throwing tier config to "read" and logs `tier_unreadable` in agent_audit.
+ */
+export function resolveClientTier(
+  rawOrReader: string | undefined | (() => string | undefined),
+  options?: { clientId?: string; index?: CortexIndex; defaultWhenMissing?: PermissionTier },
+): ResolvedClientTier {
+  const clientId = options?.clientId ?? "unknown-client";
+  const auditUnreadable = (detail: string) => {
+    if (!options?.index) return;
+    options.index.logAudit({
+      timestamp: new Date().toISOString(),
+      client_id: clientId,
+      tier: "read",
+      tool_or_resource: "policy:resolve_client_tier",
+      allowed: false,
+      reason: `tier_unreadable: ${detail}`,
+      returned_ids: [],
+      destination_status: options.index.getClientDestinationStatus(clientId),
+    });
+  };
+
+  let raw: string | undefined;
+  if (typeof rawOrReader === "function") {
+    try {
+      raw = rawOrReader();
+    } catch (err) {
+      auditUnreadable(err instanceof Error ? err.message : String(err));
+      return { tier: "read", degraded: true, reason: "tier_unreadable" };
+    }
+  } else {
+    raw = rawOrReader;
+  }
+
+  if (raw === undefined) {
+    return { tier: options?.defaultWhenMissing ?? "read", degraded: false };
+  }
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (Object.hasOwn(TIER_RANK, clean)) {
+    return { tier: clean as PermissionTier, degraded: false };
+  }
+  const safeDetail = typeof raw === "string" ? raw : typeof raw === "symbol" ? "symbol" : "[non-string]";
+  auditUnreadable(`invalid tier "${safeDetail}"`);
+  return { tier: "read", degraded: true, reason: "tier_unreadable" };
+}
+
 export interface ClientContext {
   client_id: string;
   tier: PermissionTier;
+  destination_status?: DestinationStatus;
 }
 
 export interface PolicyResponse<T = unknown> {
@@ -67,12 +200,34 @@ export class McpPolicyService {
     return [...this.ipcLog];
   }
 
+  private destStatus(ctx: ClientContext): DestinationStatus {
+    return ctx.destination_status ?? this.index.getClientDestinationStatus(ctx.client_id);
+  }
+
   private guard(
     ctx: ClientContext,
     requiredTier: PermissionTier,
     target: string,
     mode: "read" | "write" = "read",
   ): PolicyResponse | null {
+    const dest = this.destStatus(ctx);
+    if (dest === "disabled") {
+      this.index.logAudit({
+        timestamp: new Date().toISOString(),
+        client_id: ctx.client_id,
+        tier: ctx.tier,
+        tool_or_resource: target,
+        allowed: false,
+        reason: "CLIENT_DISABLED",
+        returned_ids: [],
+        destination_status: dest,
+      });
+      return {
+        ok: false,
+        error: "CLIENT_DISABLED",
+        message: `Client "${ctx.client_id}" destination_status is disabled.`,
+      };
+    }
     if (mode === "read" && this.index.getReadingOff()) {
       this.index.logAudit({
         timestamp: new Date().toISOString(),
@@ -82,6 +237,7 @@ export class McpPolicyService {
         allowed: false,
         reason: "READING_OFF",
         returned_ids: [],
+        destination_status: dest,
       });
       return {
         ok: false,
@@ -99,6 +255,7 @@ export class McpPolicyService {
         allowed: false,
         reason: "WRITING_OFF",
         returned_ids: [],
+        destination_status: dest,
       });
       return {
         ok: false,
@@ -120,6 +277,7 @@ export class McpPolicyService {
           ? `INVALID_TIER: unknown client tier "${String(ctx.tier)}"`
           : `INSUFFICIENT_TIER: requires ${requiredTier}, client has ${ctx.tier}`,
         returned_ids: [],
+        destination_status: dest,
       });
       return {
         ok: false,
@@ -142,6 +300,7 @@ export class McpPolicyService {
       allowed: true,
       reason: "OK",
       returned_ids: returnedIds,
+      destination_status: this.destStatus(ctx),
     });
     if (returnedIds.length > 0) {
       this.synapseBus.emit(target, ctx.client_id, returnedIds);
@@ -168,6 +327,7 @@ export class McpPolicyService {
       query: string;
       author_role?: AuthorRole;
       shelf?: ShelfFilter;
+      scope?: SearchScope;
       project_slug?: string;
       source_app?: string;
       tag?: string;
@@ -182,7 +342,17 @@ export class McpPolicyService {
     const denied = this.guard(ctx, "read", "cortex_search", "read");
     if (denied) return denied;
     const mode = args.mode ?? "compact";
-    const hits = this.index.search({ ...args, mode });
+    const redactNames = this.index.getRedactNamesOnRead();
+    const hits = this.index.search({ ...args, mode }).map((h) =>
+      redactNames
+        ? {
+            ...h,
+            title: redactProperNames(h.title),
+            snippet: redactProperNames(h.snippet),
+            human_delta: h.human_delta ? redactProperNames(h.human_delta) : h.human_delta,
+          }
+        : h,
+    );
     this.recordAllow(ctx, "cortex_search", hits.map((h) => h.engram_id));
     if (mode === "compact") {
       const compactHits = hits.map((h) => ({
@@ -195,6 +365,10 @@ export class McpPolicyService {
         created_at: h.created_at,
         project_slug: h.project_slug,
         score: Number(h.score.toFixed(3)),
+        ...(h.origin ? { origin: h.origin } : {}),
+        ...(h.prompt_lineage_id ? { prompt_lineage_id: h.prompt_lineage_id } : {}),
+        ...(h.human_delta ? { human_delta: h.human_delta } : {}),
+        ...(h.reused_count ? { reused_count: h.reused_count } : {}),
       }));
       return { ok: true, data: { hits: compactHits, count: compactHits.length, mode } };
     }
@@ -211,17 +385,26 @@ export class McpPolicyService {
     }
     this.recordAllow(ctx, "cortex_get_engram", [engramId]);
     this.learnFromOpening(ctx, engramId);
+    if (this.index.getRedactNamesOnRead()) {
+      const redactedRow: Record<string, unknown> = {
+        ...row,
+        title: typeof row.title === "string" ? redactProperNames(row.title) : row.title,
+        content: typeof row.content === "string" ? redactProperNames(row.content) : row.content,
+      };
+      return { ok: true, data: redactedRow };
+    }
     return { ok: true, data: row };
   }
 
   getFolio(ctx: ClientContext, folioId: string): PolicyResponse {
     const denied = this.guard(ctx, "read", "cortex_get_folio");
     if (denied) return denied;
-    const folio = this.index.getFolio(folioId);
-    if (!folio) {
+    const rawFolio = this.index.getFolio(folioId);
+    if (!rawFolio) {
       this.recordAllow(ctx, "cortex_get_folio", []);
       return { ok: false, error: "NOT_FOUND", message: `Folio "${folioId}" not found.` };
     }
+    const folio = this.index.getRedactNamesOnRead() ? redactFolio(rawFolio) : rawFolio;
     this.recordAllow(ctx, "cortex_get_folio", [folio.folio_id]);
     return { ok: true, data: { folio, markdown: renderFolioMarkdown(folio) } };
   }
@@ -297,7 +480,10 @@ export class McpPolicyService {
   spineSnapshot(ctx: ClientContext, limit = 100, shelf: ShelfFilter = "kept"): PolicyResponse {
     const denied = this.guard(ctx, "suggest", "cortex_spine_snapshot", "read");
     if (denied) return denied;
-    const snap = this.index.getSpineSnapshot(limit, shelf);
+    const rawSnap = this.index.getSpineSnapshot(limit, shelf);
+    const snap = this.index.getRedactNamesOnRead()
+      ? { ...rawSnap, nodes: rawSnap.nodes.map((n) => ({ ...n, title: redactProperNames(n.title) })) }
+      : rawSnap;
     this.recordAllow(ctx, "cortex_spine_snapshot", snap.nodes.map((n) => n.engram_id));
     return { ok: true, data: snap };
   }
@@ -338,7 +524,7 @@ export class McpPolicyService {
 
   proposeEngram(
     ctx: ClientContext,
-    payload: { title: string; content: string; author_role: AuthorRole; project_slug?: string; tags?: string[] },
+    payload: { title: string; content: string; author_role: AuthorRole; project_slug?: string; tags?: string[]; person_said?: string },
   ): PolicyResponse {
     const denied = this.guard(ctx, "write", "cortex_propose_engram", "write");
     if (denied) return denied;
@@ -348,6 +534,7 @@ export class McpPolicyService {
       action: "append_engram",
       status: "pending",
       created_at: new Date().toISOString(),
+      ...(payload.person_said !== undefined ? { person_said: payload.person_said } : {}),
       payload,
     };
     this.index.saveProposal(proposal);
@@ -355,10 +542,13 @@ export class McpPolicyService {
     return { ok: true, data: proposal };
   }
 
-  proposeFolioUpdate(ctx: ClientContext, payload: { folio_id: string; sections: FolioSection[] }): PolicyResponse {
+  proposeFolioUpdate(
+    ctx: ClientContext,
+    payload: { folio_id: string; sections: FolioSection[]; person_said?: string },
+  ): PolicyResponse {
     const denied = this.guard(ctx, "write", "cortex_propose_folio_update", "write");
     if (denied) return denied;
-    const check = verifyFolioCitations(payload.sections, (id) => this.ledger.getById(id));
+    const check = verifyFolioCitations(payload.sections, (id) => this.index.getCitationMeta(id) ?? this.ledger.getById(id));
     if (!check.valid) {
       this.index.logAudit({
         timestamp: new Date().toISOString(),
@@ -368,6 +558,7 @@ export class McpPolicyService {
         allowed: false,
         reason: `CITATION_REJECTED: ${check.errors[0]}`,
         returned_ids: [],
+        destination_status: this.destStatus(ctx),
       });
       return { ok: false, error: "CITATION_REJECTED", message: check.errors.join("; ") };
     }
@@ -377,6 +568,7 @@ export class McpPolicyService {
       action: "update_folio",
       status: "pending",
       created_at: new Date().toISOString(),
+      ...(payload.person_said !== undefined ? { person_said: payload.person_said } : {}),
       payload,
     };
     this.index.saveProposal(proposal);
@@ -393,16 +585,29 @@ export class McpPolicyService {
   }
 
   // --- Tier 5 Composite Sync Tools (cortex_sync_brief, cortex_apply_sync) ---
-  syncBrief(ctx: ClientContext, options?: { limit?: number }): PolicyResponse {
+  syncBrief(ctx: ClientContext, options?: { limit?: number; scope?: SearchScope }): PolicyResponse {
     const denied = this.guard(ctx, "read", "cortex_sync_brief", "read");
     if (denied) return denied;
     if (!this.engine) {
       return { ok: false, error: "ENGINE_UNAVAILABLE", message: "Cortex engine reference not bound." };
     }
-    const brief = buildSyncBrief(this.engine, options);
+    const rawBrief = buildSyncBrief(this.engine, options);
+    const redactNames = this.index.getRedactNamesOnRead();
+    const brief = redactNames
+      ? {
+          ...rawBrief,
+          orphans: rawBrief.orphans.map((o) => ({ ...o, title: redactProperNames(o.title) })),
+          stale_folios: rawBrief.stale_folios.map((f) => ({ ...f, title: redactProperNames(f.title) })),
+          recent_self: rawBrief.recent_self.map((r) => ({ ...r, title: redactProperNames(r.title) })),
+          ...(rawBrief.recent_ai_ops
+            ? { recent_ai_ops: rawBrief.recent_ai_ops.map((r) => ({ ...r, title: redactProperNames(r.title) })) }
+            : {}),
+        }
+      : rawBrief;
     const touchedIds = [
       ...brief.orphans.map((o) => o.engram_id),
       ...brief.recent_self.map((r) => r.engram_id),
+      ...(brief.recent_ai_ops ?? []).map((r) => r.engram_id),
     ];
     this.recordAllow(ctx, "cortex_sync_brief", touchedIds);
     return { ok: true, data: brief };
@@ -437,26 +642,37 @@ export class McpPolicyService {
     }
 
     if (uri === "cortex://engrams") {
-      const rows = this.index.queryChronological({ limit: 200 });
+      const rawRows = this.index.queryChronological({ limit: 200 });
+      const rows: Array<Record<string, unknown>> = this.index.getRedactNamesOnRead()
+        ? rawRows.map((r) => ({ ...r, title: typeof r.title === "string" ? redactProperNames(r.title) : r.title }))
+        : rawRows;
       this.recordAllow(ctx, uri, rows.map((r) => String(r.engram_id)));
       return { ok: true, data: { mimeType: "application/json", text: JSON.stringify(rows, null, 2) } };
     }
 
     if (uri.startsWith("cortex://engram/")) {
       const id = uri.slice("cortex://engram/".length);
-      const row = this.index.getPublicEngram(id);
-      if (!row) {
+      const rawRow = this.index.getPublicEngram(id);
+      if (!rawRow) {
         this.recordAllow(ctx, uri, []);
         return { ok: false, error: "NOT_FOUND_OR_RESTRICTED", message: "Engram not found, private, or redacted." };
       }
+      const row = this.index.getRedactNamesOnRead()
+        ? {
+            ...rawRow,
+            title: typeof rawRow.title === "string" ? redactProperNames(rawRow.title) : rawRow.title,
+            content: typeof rawRow.content === "string" ? redactProperNames(rawRow.content) : rawRow.content,
+          }
+        : rawRow;
       this.recordAllow(ctx, uri, [id]);
       return { ok: true, data: { mimeType: "application/json", text: JSON.stringify(row, null, 2) } };
     }
 
     if (uri === "cortex://folios") {
+      const redactNames = this.index.getRedactNamesOnRead();
       const folios = this.index.listFolios().map((f) => ({
         folio_id: f.folio_id,
-        title: f.title,
+        title: redactNames ? redactProperNames(f.title) : f.title,
         intent: f.intent,
         status: f.status,
         project_slug: f.project_slug,
@@ -468,17 +684,21 @@ export class McpPolicyService {
 
     if (uri.startsWith("cortex://folio/")) {
       const slug = uri.slice("cortex://folio/".length);
-      const folio = this.index.getFolio(slug);
-      if (!folio) {
+      const rawFolio = this.index.getFolio(slug);
+      if (!rawFolio) {
         this.recordAllow(ctx, uri, []);
         return { ok: false, error: "NOT_FOUND", message: `Folio "${slug}" not found.` };
       }
+      const folio = this.index.getRedactNamesOnRead() ? redactFolio(rawFolio) : rawFolio;
       this.recordAllow(ctx, uri, [folio.folio_id]);
       return { ok: true, data: { mimeType: "text/markdown", text: renderFolioMarkdown(folio) } };
     }
 
     if (uri === "cortex://graph/spine") {
-      const snap = this.index.getSpineSnapshot(200);
+      const rawSnap = this.index.getSpineSnapshot(200);
+      const snap = this.index.getRedactNamesOnRead()
+        ? { ...rawSnap, nodes: rawSnap.nodes.map((n) => ({ ...n, title: redactProperNames(n.title) })) }
+        : rawSnap;
       this.recordAllow(ctx, uri, snap.nodes.map((n) => n.engram_id));
       return { ok: true, data: { mimeType: "application/json", text: JSON.stringify(snap, null, 2) } };
     }
