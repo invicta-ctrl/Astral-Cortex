@@ -7,6 +7,7 @@ import {
   deriveProjectSlug,
   formatToolSummary,
   isNoiseMessage,
+  isSystemEventEnvelope,
   resolveAccountRoots,
   shortSessionTag,
   stripBase64AndBinary,
@@ -232,14 +233,24 @@ export class ClaudeCodeAdapter implements SessionAdapter {
         }
         const merged = textParts.join("\n").trim();
         if (!isNoiseMessage(merged)) {
-          // Subagent user prompts are task briefs delegated by the parent AI, never typed by the human.
-          turns.push({
-            turn_index: turnCounter++,
-            author_role: isSubagent ? "ai" : "self",
-            content: merged,
-            occurred_at: occurredAt,
-            tags: isSubagent ? [...subTags, accTag] : ["layer:ai-session", accTag],
-          });
+          if (isSystemEventEnvelope(merged)) {
+            turns.push({
+              turn_index: turnCounter++,
+              author_role: "other",
+              content: merged,
+              occurred_at: occurredAt,
+              tags: ["layer:system-event", accTag, ...subTags],
+            });
+          } else {
+            // Subagent user prompts are task briefs delegated by the parent AI, never typed by the human.
+            turns.push({
+              turn_index: turnCounter++,
+              author_role: isSubagent ? "ai" : "self",
+              content: merged,
+              occurred_at: occurredAt,
+              tags: isSubagent ? [...subTags, accTag] : ["layer:ai-session", accTag],
+            });
+          }
         }
       } else if (role === "assistant") {
         const textParts: string[] = [];

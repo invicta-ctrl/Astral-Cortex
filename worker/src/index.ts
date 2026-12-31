@@ -1,5 +1,8 @@
 // Astral Cortex Always-On Cloudflare Worker (D1 FTS5 Memory Mirror + Bidirectional Outbox Sync + Fail-Closed Kill Switches)
 import { createHash } from "node:crypto";
+import { DIGEST_NAMES, RULE, aboutPeople, heavy, quoted, refusalOf, withdrawal } from "../../src/sync/outbound";
+import { removeSecrets, withoutSecrets } from "../../src/secrets";
+import { d1Grants } from "./grants";
 import { createWorkerOAuth, timingSafeSame } from "./oauth";
 
 export interface D1Result<T = Record<string, unknown>> {
@@ -32,19 +35,7 @@ const MCP_CORS = {
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
 };
 
-const SECRET_RE = [
-  /\bsk-(?:ant|proj)-[A-Za-z0-9_-]{16,}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{25,}\b/g,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\bBearer\s+[A-Za-z0-9._-]{24,}\b/gi,
-];
-
-function scrub(text: string): string {
-  let out = String(text ?? "");
-  for (const re of SECRET_RE) out = out.replace(re, "[REDACTED]");
-  return out;
-}
+const scrub = (text: string): string => removeSecrets(String(text ?? "")).text;
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -154,8 +145,9 @@ function jsonRpcError(id: unknown, code: number, message: string) {
   });
 }
 
+/** What an assistant is given: rows an older build stored may still hold a key, so it is taken out on the way out too. */
 function textResult(text: string, isError = false) {
-  return { content: [{ type: "text", text }], isError };
+  return { content: [{ type: "text", text: scrub(text) }], isError };
 }
 
 function ftsQuery(raw: string): string {
@@ -205,6 +197,10 @@ const setSetting = (db: D1Database, key: string, value: string) =>
   db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value IS NOT excluded.value")
     .bind(key, value);
 
+/** Asked by every read of records: an older build may have sent more than this. */
+/** The owner's and AI records, and the cards of heavy files. `of` is the table's alias with its dot. */
+const served = (of = "") => `(${of}author_role IN ('self', 'ai') OR (${of}author_role = 'other' AND instr(${of}tags_json, '"layer:artifact"') > 0))`;
+
 /** What the PC worked out by counting: which records belong together. One row, kept in memory between requests. */
 let relatedCache: { at: number; ids: Record<string, string[]> } | null = null;
 
@@ -217,9 +213,27 @@ async function getRelated(db: D1Database, engramId: string) {
   const ids = relatedCache.ids[engramId] ?? [];
   if (!ids.length) return [];
   // Read by their keys, so a record that was redacted since is left out.
-  const rows = await db.prepare(`SELECT engram_id, title, created_at FROM engrams WHERE engram_id IN (${ids.map(() => "?").join(", ")}) AND redacted = 0`)
+  const rows = await db.prepare(`SELECT engram_id, title, created_at FROM engrams WHERE engram_id IN (${ids.map(() => "?").join(", ")}) AND redacted = 0 AND ${served()}`)
     .bind(...ids).all<{ engram_id: string; title: string; created_at: string }>();
   return rows.results.sort((a, b) => ids.indexOf(a.engram_id) - ids.indexOf(b.engram_id));
+}
+
+/** A folio is served only while every record it cites is here and is the owner's or an AI's. */
+async function servable(db: D1Database, markdown: string): Promise<boolean> {
+  const cited = [...new Set(markdown.match(/eng_\w+/g) ?? [])];
+  if (!cited.length) return false;
+  const held = await db.prepare(`SELECT COUNT(*) AS n FROM engrams WHERE engram_id IN (SELECT value FROM json_each(?)) AND redacted = 0 AND ${served()}`)
+    .bind(JSON.stringify(cited)).first<{ n: number }>();
+  return held?.n === cited.length;
+}
+
+/** The listed digests written since the PC first sent them under the rule. An older copy counted records that stay. */
+async function servableDigests(db: D1Database) {
+  const since = await db.prepare("SELECT value FROM settings WHERE key = 'rule_since'").first<{ value: string }>();
+  if (!since) return [];
+  const rows = await db.prepare(`SELECT name, content, updated_at FROM digests WHERE name IN (${DIGEST_NAMES.map(() => "?").join(", ")}) AND updated_at >= ? ORDER BY name`)
+    .bind(...DIGEST_NAMES, since.value).all<{ name: string; content: string; updated_at: string }>();
+  return rows.results;
 }
 
 type CortexHealthStats = { engrams_kept: number; engrams_saved: number; folios: number; digests: number };
@@ -256,6 +270,7 @@ export default {
       keyPrefix: "astral-cortex",
       tokenLabel: "ASTRAL_CORTEX_TOKEN",
       github,
+      grants: d1Grants(env.DB),
     });
 
     const { pathname } = new URL(request.url);
@@ -266,6 +281,7 @@ export default {
         status: "ok",
         name: "astral-cortex",
         mode: "cloudflare-worker",
+        rule: RULE,
         engrams_kept: stats.engrams_kept,
         engrams_saved: stats.engrams_saved,
         folios: stats.folios,
@@ -277,17 +293,49 @@ export default {
     if (oauthResp) return oauthResp;
 
     // ---- PC <-> Cloud Bidirectional Sync API (strictly CORTEX_TOKEN Bearer) ----
-    if (pathname.startsWith("/api/sync/")) {
+    if (pathname.startsWith("/api/sync/") || pathname === "/api/grants" || pathname === "/api/grants/revoke") {
       const sent = /^Bearer +(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
       if (!sent || !timingSafeSame(sent, token)) return new Response("Unauthorized", { status: 401 });
+
+      // The mirror changes only once its owner has set it up (schema.sql adds the grants table): until then a push or an
+      // acknowledgement is refused and nothing is written.
+      // Only a missing table means that. Any other failure of the database is said to be one, and nothing goes on.
+      const closed = () => env.DB.prepare("SELECT 1 FROM grants LIMIT 1").first().then(() => null, (err: unknown) =>
+        /no such table/i.test(String((err as Error)?.message))
+          ? Response.json({ error: "NOT_SET_UP", message: "The grants table is missing: apply schema.sql. Nothing was changed." }, { status: 409 })
+          : Response.json({ error: "DATABASE_ERROR", message: "The database did not answer. Nothing was changed." }, { status: 503 }));
+      if (pathname === "/api/grants" || pathname === "/api/grants/revoke") {
+        const no = await closed();
+        if (no) return no;
+      }
+
+      // The apps and devices that may read the mirror, and ending one or all of them.
+      if (pathname === "/api/grants" && request.method === "GET") return Response.json({ grants: await d1Grants(env.DB).list() });
+      if (pathname === "/api/grants/revoke" && request.method === "POST") {
+        const { id, all } = (await request.json()) as { id?: unknown; all?: unknown };
+        if (all !== true && typeof id !== "string") return Response.json({ error: "NAME_ONE_OR_ALL" }, { status: 400 });
+        return Response.json({ ok: true, revoked: await d1Grants(env.DB).revoke(all === true ? null : String(id), Math.floor(Date.now() / 1000)) });
+      }
 
       if (pathname === "/api/sync/outbox" && request.method === "GET") {
         const rows = await env.DB
           .prepare("SELECT id, op, idempotency_key, payload_json, created_at FROM sync_outbox WHERE pulled = 0 ORDER BY id ASC LIMIT 100")
-          .all();
+          .all<{ id: number; op: string; idempotency_key: string; payload_json: string; created_at: string }>();
+        // An item written before it carried its author is given the one stored with the note.
+        for (const item of rows.results) {
+          const payload = parsed<Record<string, unknown>>(item.payload_json, {});
+          if (payload.author_role !== undefined) continue;
+          const note = await env.DB
+            .prepare("SELECT author_role FROM engrams WHERE shelf = ? AND created_at = ? AND source_app = 'astral-cortex-cloud' AND title = ? AND content = ?")
+            .bind(String(payload.shelf), item.created_at, String(payload.title), String(payload.content))
+            .first<{ author_role: string }>();
+          if (note) item.payload_json = JSON.stringify({ ...payload, author_role: note.author_role });
+        }
         return Response.json({ items: rows.results });
       }
       if (pathname === "/api/sync/outbox/ack" && request.method === "POST") {
+        const no = await closed();
+        if (no) return no;
         const { ids } = (await request.json()) as { ids?: number[] };
         const clean = (ids ?? []).filter((n) => Number.isInteger(n) && n > 0);
         if (clean.length) {
@@ -300,7 +348,7 @@ export default {
       if (pathname === "/api/sync/state" && request.method === "GET") {
         const hashRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'sync_hash'").first<{ value: string }>().catch(() => null);
         const stats = await getCachedCortexStats(env.DB);
-        return Response.json({ sync_hash: hashRow?.value ?? "", stats });
+        return Response.json({ sync_hash: hashRow?.value ?? "", stats, rule: RULE });
       }
       if (pathname === "/api/sync/manifest" && request.method === "GET") {
         const eng = await env.DB.prepare("SELECT engram_id, sha256 FROM engrams").all<{ engram_id: string; sha256: string }>();
@@ -317,14 +365,20 @@ export default {
           engrams?: Array<{
             engram_id: string; created_at: string; shelf: string; author_role: string;
             source_platform: string; source_app: string; title: string; content: string;
-            project_slug: string | null; tags: string[]; redacted?: boolean; sha256: string;
+            project_slug: string | null; tags: string[]; redacted?: boolean; private?: boolean; sha256: string;
           }>;
           folios?: Array<{ project_slug: string; title: string; status: string; markdown: string; sha256: string }>;
           digests?: Array<{ name: string; content: string; sha256: string }>;
           settings?: Record<string, string>;
           sync_hash?: string;
           stats?: CortexHealthStats;
+          rule?: number;
+          guard?: number;
         };
+        const no = await closed();
+        if (no) return no;
+        // A build from before the guard sends folios, settings and counts that nothing here can check: it changes nothing.
+        if (body.guard !== RULE) return Response.json({ error: "OLD_BUILD", message: "Update Cortex on the PC. Nothing was changed." }, { status: 409 });
         if ((body.engrams?.length ?? 0) > MAX_ROWS_PER_PUSH) {
           return Response.json({ error: "TOO_MANY", message: `Send at most ${MAX_ROWS_PER_PUSH} at a time.` }, { status: 413 });
         }
@@ -333,9 +387,45 @@ export default {
         }
         const nowIso = new Date().toISOString();
         const stmts: D1PreparedStatement[] = [];
-        for (const e of body.engrams ?? []) {
-          const tagsJson = JSON.stringify(e.tags ?? []);
-          const tagsFlat = (e.tags ?? []).join(" ");
+        // The PC's own rule, applied again to whatever arrives. A redacted row only ever blanks: nothing but its ID is kept.
+        const engrams = (body.engrams ?? []).flatMap((e) => {
+          if (e.redacted === true) return [withdrawal(String(e.engram_id))];
+          return refusalOf(e) ? [] : [e];
+        });
+        // A folio goes in only if every record it cites is held here as allowed or arrives with it: an ID that is not known
+        // cannot be told from a refused one. Nor may it repeat a row refused in this very push.
+        const arriving = new Set(engrams.filter((e) => !e.redacted).map((e) => e.engram_id));
+        const turnedAway = (body.engrams ?? []).filter((e) => e.redacted === true || !arriving.has(e.engram_id));
+        const folios: NonNullable<typeof body.folios> = [];
+        // A folio sent as withdrawn blanks the copy that is there, and makes none.
+        const offered = (body.folios ?? []).filter((f) => f.sha256 !== "withdrawn");
+        for (const f of body.folios ?? []) {
+          if (f.sha256 === "withdrawn") {
+            stmts.push(env.DB.prepare("UPDATE folios SET title = '', markdown = '', status = 'withdrawn', sha256 = 'withdrawn', updated_at = ? WHERE project_slug = ?").bind(nowIso, String(f.project_slug)));
+          }
+        }
+        for (const f of offered) {
+          const markdown = String(f.markdown);
+          if (heavy(markdown)) continue;
+          const cited = [...new Set(markdown.match(/eng_\w+/g) ?? [])];
+          if (removeSecrets(`${f.title}\n${markdown}`).unsure.length) continue;
+          if (!cited.length || aboutPeople(String(f.project_slug)) || turnedAway.some((e) => cited.includes(e.engram_id))) continue;
+          const held = await env.DB
+            .prepare(`SELECT engram_id FROM engrams WHERE engram_id IN (SELECT value FROM json_each(?)) AND redacted = 0 AND ${served()}`)
+            .bind(JSON.stringify(cited)).all<{ engram_id: string }>();
+          const known = new Set([...arriving, ...held.results.map((r) => r.engram_id)]);
+          if (!cited.every((id) => known.has(id))) continue;
+          const lines = markdown.replace(/\[\^eng_\w+\]/g, "").split("\n").map((text) => ({ text, written: "9999" }));
+          if (quoted(lines, turnedAway.map((e) => ({ text: `${e.title ?? ""}\n${e.content ?? ""}`, created_at: "" }))).size) continue;
+          folios.push(f);
+        }
+        const digests = body.rule === RULE ? (body.digests ?? []).filter((d) => DIGEST_NAMES.includes(d.name)) : [];
+        const settings = Object.entries(body.settings ?? {}).filter(([k]) => ["reading_off", "writing_off", "related", "topics"].includes(k));
+        const refused = (body.engrams?.length ?? 0) - engrams.length + offered.length - folios.length + (body.digests?.length ?? 0) - digests.length;
+        for (const e of engrams) {
+          const tags = withoutSecrets(e.tags ?? []);
+          const tagsJson = JSON.stringify(tags);
+          const tagsFlat = tags.join(" ");
           // O(1) FTS5 delete via rowid (NEVER WHERE engram_id = ? on UNINDEXED column, which causes O(N^2) table scans!)
           stmts.push(env.DB.prepare("DELETE FROM engrams_fts WHERE rowid = (SELECT rowid FROM engrams WHERE engram_id = ?)").bind(e.engram_id));
           stmts.push(
@@ -355,15 +445,20 @@ export default {
             );
           }
         }
-        for (const f of body.folios ?? []) {
+        for (const f of folios) {
           stmts.push(
             env.DB.prepare(
               "INSERT INTO folios (project_slug, title, status, markdown, sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
                 "ON CONFLICT(project_slug) DO UPDATE SET title=excluded.title, status=excluded.status, markdown=excluded.markdown, sha256=excluded.sha256, updated_at=excluded.updated_at",
-            ).bind(f.project_slug, f.title, f.status, scrub(f.markdown), f.sha256, nowIso),
+            ).bind(f.project_slug, scrub(f.title), f.status, scrub(f.markdown), f.sha256, nowIso),
           );
         }
-        for (const d of body.digests ?? []) {
+        if (body.rule === RULE) {
+          // Only listed digests stay, and only those written from here on are served.
+          stmts.push(env.DB.prepare(`DELETE FROM digests WHERE name NOT IN (${DIGEST_NAMES.map(() => "?").join(", ")})`).bind(...DIGEST_NAMES));
+          stmts.push(env.DB.prepare("INSERT INTO settings (key, value) VALUES ('rule_since', ?) ON CONFLICT(key) DO NOTHING").bind(nowIso));
+        }
+        for (const d of digests) {
           stmts.push(
             env.DB.prepare(
               "INSERT INTO digests (name, content, sha256, updated_at) VALUES (?, ?, ?, ?) " +
@@ -371,9 +466,7 @@ export default {
             ).bind(d.name, scrub(d.content), d.sha256, nowIso),
           );
         }
-        for (const [k, v] of Object.entries(body.settings ?? {})) {
-          if (k !== "writes") stmts.push(setSetting(env.DB, k, scrub(String(v))));
-        }
+        for (const [k, v] of settings) stmts.push(setSetting(env.DB, k, scrub(String(v))));
         if (typeof body.sync_hash === "string") stmts.push(setSetting(env.DB, "sync_hash", body.sync_hash));
         if (body.stats) {
           stmts.push(setSetting(env.DB, "health_stats", JSON.stringify(body.stats)));
@@ -384,10 +477,11 @@ export default {
         return Response.json({
           ok: true,
           upserted: {
-            engrams: body.engrams?.length ?? 0,
-            folios: body.folios?.length ?? 0,
-            digests: body.digests?.length ?? 0,
+            engrams: engrams.length,
+            folios: folios.length,
+            digests: digests.length,
           },
+          refused,
         });
       }
       return new Response("Not found", { status: 404 });
@@ -397,7 +491,7 @@ export default {
     if (pathname !== "/mcp" && pathname !== "/") return new Response("Not found", { status: 404 });
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: MCP_CORS });
 
-    const denied = oauth.guard(request);
+    const denied = await oauth.guard(request);
     if (denied) return denied;
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405, headers: { Allow: "POST, OPTIONS", ...MCP_CORS } });
@@ -448,7 +542,7 @@ export default {
         const shelf = String(args.shelf ?? "all");
         const limit = Math.min(50, Math.max(1, Number(args.limit ?? 10)));
         const mode = String(args.mode ?? "compact");
-        const conds = ["e.redacted = 0"];
+        const conds = ["e.redacted = 0", `${served("e.")}`];
         const binds: unknown[] = [q];
         if (shelf === "kept" || shelf === "saved") { conds.push("e.shelf = ?"); binds.push(shelf); }
         if (args.project_slug) { conds.push("e.project_slug = ?"); binds.push(String(args.project_slug)); }
@@ -482,7 +576,7 @@ export default {
 
       if (name === "cortex_get_engram") {
         const row = await env.DB
-          .prepare("SELECT * FROM engrams WHERE engram_id = ? AND redacted = 0")
+          .prepare(`SELECT * FROM engrams WHERE engram_id = ? AND redacted = 0 AND ${served()}`)
           .bind(String(args.engram_id ?? ""))
           .first();
         if (!row) return jsonRpc(id, textResult("Engram not found.", true));
@@ -493,7 +587,7 @@ export default {
       if (name === "cortex_get_folio") {
         const slug = String(args.project_slug ?? "");
         const row = await env.DB.prepare("SELECT * FROM folios WHERE project_slug = ?").bind(slug).first<{ markdown: string; status: string; updated_at: string }>();
-        if (!row) return jsonRpc(id, textResult(`No folio found for project "${slug}".`, true));
+        if (!row || !(await servable(env.DB, row.markdown))) return jsonRpc(id, textResult(`No folio found for project "${slug}".`, true));
         return jsonRpc(id, textResult(row.markdown));
       }
 
@@ -501,27 +595,29 @@ export default {
         const limit = Math.min(200, Math.max(1, Number(args.limit ?? 50)));
         const slug = args.project_slug ? String(args.project_slug) : null;
         const engRows = slug
-          ? await env.DB.prepare("SELECT engram_id, created_at, title, project_slug, tags_json FROM engrams WHERE shelf = 'kept' AND redacted = 0 AND project_slug = ? ORDER BY created_at DESC LIMIT ?").bind(slug, limit).all()
-          : await env.DB.prepare("SELECT engram_id, created_at, title, project_slug, tags_json FROM engrams WHERE shelf = 'kept' AND redacted = 0 ORDER BY created_at DESC LIMIT ?").bind(limit).all();
+          ? await env.DB.prepare(`SELECT engram_id, created_at, title, project_slug, tags_json FROM engrams WHERE shelf = 'kept' AND redacted = 0 AND ${served()} AND project_slug = ? ORDER BY created_at DESC LIMIT ?`).bind(slug, limit).all()
+          : await env.DB.prepare(`SELECT engram_id, created_at, title, project_slug, tags_json FROM engrams WHERE shelf = 'kept' AND redacted = 0 AND ${served()} ORDER BY created_at DESC LIMIT ?`).bind(limit).all();
         const folRows = slug
-          ? await env.DB.prepare("SELECT project_slug, title, status, updated_at FROM folios WHERE project_slug = ?").bind(slug).all()
-          : await env.DB.prepare("SELECT project_slug, title, status, updated_at FROM folios ORDER BY updated_at DESC").all();
+          ? await env.DB.prepare("SELECT project_slug, title, status, updated_at, markdown FROM folios WHERE project_slug = ?").bind(slug).all()
+          : await env.DB.prepare("SELECT project_slug, title, status, updated_at, markdown FROM folios ORDER BY updated_at DESC").all();
+        const folios = [];
+        for (const { markdown, ...folio } of folRows.results as Array<{ markdown: string }>) if (await servable(env.DB, markdown)) folios.push(folio);
         const topicRow = slug ? null : await env.DB.prepare("SELECT value FROM settings WHERE key = 'topics'").first<{ value: string }>();
         const topics = parsed<unknown[]>(topicRow?.value, []);
         return jsonRpc(id, textResult(JSON.stringify(
-          { shelf: "kept", engrams: engRows.results, folios: folRows.results, ...(topics.length ? { topics } : {}) }, null, 2,
+          { shelf: "kept", engrams: engRows.results, folios, ...(topics.length ? { topics } : {}) }, null, 2,
         )));
       }
 
       if (name === "cortex_digests") {
         const reqName = args.name ? String(args.name) : "";
+        const rows = await servableDigests(env.DB);
         if (reqName) {
-          const row = await env.DB.prepare("SELECT name, content, updated_at FROM digests WHERE name = ?").bind(reqName).first<{ name: string; content: string; updated_at: string }>();
+          const row = rows.find((r) => r.name === reqName);
           if (!row) return jsonRpc(id, textResult(`Digest "${reqName}" not found.`, true));
           return jsonRpc(id, textResult(`# ${row.name} (updated ${row.updated_at})\n\n${row.content}`));
         }
-        const rows = await env.DB.prepare("SELECT name, content, updated_at FROM digests ORDER BY name").all<{ name: string; content: string; updated_at: string }>();
-        const out = rows.results.map((r) => `## ${r.name} (${r.updated_at})\n${r.content}`).join("\n\n---\n\n");
+        const out = rows.map((r) => `## ${r.name} (${r.updated_at})\n${r.content}`).join("\n\n---\n\n");
         return jsonRpc(id, textResult(out || "No digests synced yet."));
       }
 
@@ -533,19 +629,28 @@ export default {
           return jsonRpc(id, textResult(JSON.stringify({ error: "DAILY_WRITE_LIMIT", message: "Not saved: today's write limit is reached. Save it again after 00:00 UTC." }), true));
         }
         const projectSlug = args.project_slug ? String(args.project_slug).toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 64) : null;
-        const tags = Array.isArray(args.tags) ? args.tags.map(String).slice(0, 16) : [];
+        const tags = Array.isArray(args.tags) ? withoutSecrets(args.tags.map(String).slice(0, 16)) : [];
         const shelf = name === "cortex_save_research" ? "kept" : "saved";
+        const author = args.author_role === undefined ? "self" : args.author_role;
         const nowIso = new Date().toISOString();
         const idem = `cloud:${Date.now()}:${crypto.randomUUID()}`;
         const engramId = `cloud_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+        // The same rule as for the PC's push: a connector may claim nothing it could not send from there.
+        const why = refusalOf({
+          engram_id: engramId, shelf, title, content, tags, project_slug: projectSlug,
+          author_role: author, private: args.private ?? false, redacted: args.redacted ?? false,
+        });
+        if (why) {
+          return jsonRpc(id, textResult(JSON.stringify({ error: "NOT_ALLOWED", reason: why, message: "Not saved: it may hold a password or a key, or is redacted, too large, about a person or by someone else." }), true));
+        }
         const hash = sha256(`${engramId}\n${shelf}\n${title}\n${content}`);
-        const payload = { title, content, project_slug: projectSlug, tags, shelf, created_at: nowIso, idempotency_key: idem };
+        const payload = { title, content, project_slug: projectSlug, tags, shelf, author_role: author, created_at: nowIso, idempotency_key: idem };
 
         await write(env.DB, [
           env.DB.prepare(
             "INSERT INTO engrams (engram_id, created_at, shelf, author_role, source_platform, source_app, title, content, project_slug, tags_json, redacted, sha256, updated_at) " +
-              "VALUES (?, ?, ?, 'self', 'manual', 'astral-cortex-cloud', ?, ?, ?, ?, 0, ?, ?)",
-          ).bind(engramId, nowIso, shelf, title, content, projectSlug, JSON.stringify(tags), hash, nowIso),
+              "VALUES (?, ?, ?, ?, 'manual', 'astral-cortex-cloud', ?, ?, ?, ?, 0, ?, ?)",
+          ).bind(engramId, nowIso, shelf, author, title, content, projectSlug, JSON.stringify(tags), hash, nowIso),
           env.DB.prepare("INSERT INTO engrams_fts (rowid, engram_id, title, content, tags) SELECT rowid, engram_id, title, content, ? FROM engrams WHERE engram_id = ?")
             .bind(tags.join(" "), engramId),
           env.DB.prepare("INSERT INTO sync_outbox (op, idempotency_key, payload_json, created_at, pulled) VALUES (?, ?, ?, ?, 0)")

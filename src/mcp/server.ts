@@ -1,3 +1,4 @@
+import { asShown } from "../secrets.js";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -13,10 +14,10 @@ export function parseClientTier(raw: string | undefined): PermissionTier {
   throw new Error(`Invalid ASTRAL_CORTEX_CLIENT_TIER "${raw}". Expected: read | suggest | write`);
 }
 
-function toToolResult(res: PolicyResponse) {
+export function toToolResult(res: PolicyResponse) {
   return {
     isError: !res.ok,
-    content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(asShown(res), null, 2) }],
   };
 }
 
@@ -37,6 +38,7 @@ export function createCortexMcpServer(
       query: z.string().min(1),
       author_role: z.enum(["self", "ai", "other"]).optional(),
       shelf: z.enum(["kept", "saved", "all"]).optional(),
+      scope: z.enum(["personal", "ai-ops", "all"]).optional(),
       project_slug: z.string().optional(),
       source_app: z.string().optional(),
       tag: z.string().optional(),
@@ -151,6 +153,7 @@ export function createCortexMcpServer(
       author_role: z.enum(["self", "ai", "other"]),
       project_slug: z.string().optional(),
       tags: z.array(z.string()).optional(),
+      person_said: z.string().optional(),
     },
     async (args) => toToolResult(policy.proposeEngram(defaultClient, args)),
   );
@@ -160,6 +163,7 @@ export function createCortexMcpServer(
     "Stage a Living Folio update Proposal with verified inline citations for HITL owner approval.",
     {
       folio_id: z.string().min(1),
+      person_said: z.string().optional(),
       sections: z.array(
         z.object({
           id: z.string().min(1),
@@ -187,8 +191,11 @@ export function createCortexMcpServer(
   server.tool(
     "cortex_sync_brief",
     "Return compact delta manifest (pending_llm, orphans, stale_folios, recent_self) so an agent can sync the brain in one call.",
-    { limit: z.number().int().min(1).max(100).optional() },
-    async ({ limit }) => toToolResult(policy.syncBrief(defaultClient, { limit })),
+    {
+      limit: z.number().int().min(1).max(100).optional(),
+      scope: z.enum(["personal", "ai-ops", "all"]).optional(),
+    },
+    async ({ limit, scope }) => toToolResult(policy.syncBrief(defaultClient, { limit, scope })),
   );
 
   server.tool(
@@ -266,7 +273,7 @@ export function createCortexMcpServer(
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }
-      return { contents: [{ uri: r.uri, mimeType: res.data.mimeType, text: res.data.text }] };
+      return { contents: [{ uri: r.uri, mimeType: res.data.mimeType, text: asShown(res.data.text) }] };
     });
   }
 
@@ -278,7 +285,7 @@ export function createCortexMcpServer(
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }
-      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: asShown(res.data.text) }] };
     },
   );
 
@@ -290,7 +297,7 @@ export function createCortexMcpServer(
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }
-      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: asShown(res.data.text) }] };
     },
   );
 
@@ -302,7 +309,7 @@ export function createCortexMcpServer(
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }
-      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: asShown(res.data.text) }] };
     },
   );
 
@@ -314,7 +321,7 @@ export function createCortexMcpServer(
       if (!res.ok || !res.data) {
         throw new Error(`${res.error ?? "ERROR"}: ${res.message ?? "Resource read denied"}`);
       }
-      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: res.data.text }] };
+      return { contents: [{ uri: uri.href, mimeType: res.data.mimeType, text: asShown(res.data.text) }] };
     },
   );
 

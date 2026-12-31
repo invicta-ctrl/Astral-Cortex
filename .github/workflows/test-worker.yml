@@ -7,6 +7,10 @@ on:
     paths:
       - "worker/**"
       - ".github/workflows/test-worker.yml"
+  pull_request:
+    paths:
+      - "worker/**"
+      - ".github/workflows/test-worker.yml"
   workflow_dispatch:
 
 permissions:

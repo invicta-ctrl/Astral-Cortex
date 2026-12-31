@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { packHandoffs } from "../handoff.js";
-import type { CortexIndex } from "../index/sqlite.js";
+import type { CortexIndex, DigestStats } from "../index/sqlite.js";
 import { writeSelfLearningState } from "../jobs/meta-loop.js";
 import { writeWorkspaceIndex } from "../workspace-index.js";
 import { defaultAiSessionsDir } from "./adapters/index.js";
@@ -30,12 +30,8 @@ function capUtf8(text: string, maxBytes = MAX_BYTES): string {
   return cut + "\n...(truncated)\n";
 }
 
-export function generateDigests(index: CortexIndex, outDir?: string, options?: DigestOptions): DigestResult {
-  const targetDir = outDir ?? join(defaultAiSessionsDir(), "digests");
-  mkdirSync(targetDir, { recursive: true });
-
-  const stats = index.getDigestStats();
-
+/** The two digests that count records and name sessions. Cloud sync builds them from the records that may leave. */
+export function recordDigests(stats: DigestStats): Array<{ name: string; content: string }> {
   // 1. sessions-index.json (< 2 KB)
   let sessionsList = stats.recent_sessions.slice(0, 12);
   let sessionsJson = JSON.stringify(
@@ -78,6 +74,18 @@ export function generateDigests(index: CortexIndex, outDir?: string, options?: D
   ];
   const projectMd = capUtf8(projectLines.join("\n"));
 
+  return [
+    { name: "sessions-index.json", content: sessionsJson },
+    { name: "project-activity.md", content: projectMd },
+  ];
+}
+
+export function generateDigests(index: CortexIndex, outDir?: string, options?: DigestOptions): DigestResult {
+  const targetDir = outDir ?? join(defaultAiSessionsDir(), "digests");
+  mkdirSync(targetDir, { recursive: true });
+
+  const stats = index.getDigestStats();
+
   // 3. tool-friction.md (< 2 KB)
   const toolLines = [
     "# Tool Friction & Activity Digest",
@@ -95,8 +103,7 @@ export function generateDigests(index: CortexIndex, outDir?: string, options?: D
   const toolMd = capUtf8(toolLines.join("\n"));
 
   const outputs = [
-    { name: "sessions-index.json", content: sessionsJson },
-    { name: "project-activity.md", content: projectMd },
+    ...recordDigests(stats),
     { name: "tool-friction.md", content: toolMd },
   ];
 

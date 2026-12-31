@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Engram, Folio, FolioIntent, FolioSection } from "../types.js";
 import type { PartitionedLedger } from "../ledger/store.js";
 import type { CortexIndex } from "../index/sqlite.js";
+import { withoutSecrets } from "../secrets.js";
 
 export const CLOSED_FOLIO_INTENTS: readonly FolioIntent[] = [
   "decision",
@@ -57,7 +58,7 @@ export function normalizeFolioSlug(slug: string): string {
  */
 export function verifyFolioCitations(
   sections: FolioSection[],
-  resolveEngram: (engramId: string) => Pick<Engram, "author_role" | "private" | "redacted"> | null,
+  resolveEngram: (engramId: string) => (Pick<Engram, "author_role" | "private" | "redacted"> & { origin?: string | null; pasted_mixed_override?: boolean; tags?: readonly string[] }) | null,
 ): CitationValidationResult {
   const errors: string[] = [];
   const inlineRefRe = /\[\^(eng_[^\]]+)\]/g;
@@ -98,6 +99,16 @@ export function verifyFolioCitations(
         if (section.author_scope === "self" && eng.author_role !== "self") {
           errors.push(
             `Section "${section.id}" line ${i}: self-scoped section rejects ${eng.author_role} citation "${cid}"`,
+          );
+        }
+        const hasPastedAiTag = Array.isArray(eng.tags) && eng.tags.some((t) => t.trim().toLowerCase() === "origin:ai-drafted-pasted");
+        const isBlockedPastedAi =
+          eng.origin === "origin:ai-drafted-pasted" ||
+          (eng.pasted_mixed_override === true && eng.origin !== "origin:human-edited-ai") ||
+          (hasPastedAiTag && eng.origin !== "origin:human-edited-ai");
+        if (section.author_scope === "self" && isBlockedPastedAi) {
+          errors.push(
+            `Section "${section.id}" line ${i}: self-scoped section rejects ${eng.origin ?? "origin:ai-drafted-pasted"} citation "${cid}"`,
           );
         }
         if (section.author_scope === "ai" && eng.author_role !== "ai") {
@@ -168,11 +179,16 @@ export function buildAndSaveFolio(
   index: CortexIndex,
   vaultDir: string | null,
 ): Folio {
+  input = withoutSecrets(input);
   if (!CLOSED_FOLIO_INTENTS.includes(input.intent)) {
     throw new Error(`Invalid Folio intent "${input.intent}". Must be one of: ${CLOSED_FOLIO_INTENTS.join(", ")}`);
   }
 
-  const check = verifyFolioCitations(input.sections, (id) => ledger.getById(id));
+  const check = verifyFolioCitations(input.sections, (id) => {
+    const meta = index.getCitationMeta(id);
+    if (meta) return meta;
+    return ledger.getById(id);
+  });
   if (!check.valid) {
     throw new Error(`Folio citation verification failed:\n${check.errors.join("\n")}`);
   }

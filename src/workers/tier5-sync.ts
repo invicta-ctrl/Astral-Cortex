@@ -1,3 +1,4 @@
+import { withoutSecrets } from "../secrets.js";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { CortexEngine } from "../engine.js";
@@ -6,7 +7,7 @@ import { PartitionedLedger } from "../ledger/store.js";
 import { makeProposalId } from "../ledger/ulid.js";
 import { hashAnatomicalSlot } from "../math/slot-hash.js";
 import { enforcePlasticityGuardrails, updateHebbianWeight, type PlasticEdge } from "../math/plasticity.js";
-import type { CortexConfig, FolioSection, Proposal, SynapseRelation } from "../types.js";
+import type { AuthorRole, CortexConfig, FolioSection, Proposal, SearchScope, SynapseRelation } from "../types.js";
 import { CitationVerifier } from "./tier1-checkers.js";
 import { LedgerWriter } from "./tier4-writers.js";
 
@@ -24,6 +25,7 @@ export function appendSyncMeta(
   record: SyncMetaRecord,
   ledger?: PartitionedLedger,
 ): void {
+  record = withoutSecrets(record);
   const lockOwner = ledger ?? new PartitionedLedger(cfg.ledgerDir, cfg.keyRef);
   const cipher = createAtRestCipher(cfg.keyRef);
   const target = syncMetaPath(cfg.homeDir);
@@ -115,14 +117,16 @@ export interface SyncBriefResponse {
   orphans: Array<{ engram_id: string; title: string; author_role: string; created_at: string; project_slug: string | null }>;
   stale_folios: Array<{ folio_id: string; title: string; project_slug: string | null; updated_at: string }>;
   recent_self: Array<{ engram_id: string; title: string; created_at: string; project_slug: string | null; tags: string[] }>;
+  recent_ai_ops?: Array<{ engram_id: string; title: string; author_role: AuthorRole; created_at: string; project_slug: string | null; tags: string[] }>;
 }
 
 /** Powers `cortex_sync_brief`: compact delta manifest for single-call frontier/local brain sync. */
 export function buildSyncBrief(
   engine: CortexEngine,
-  options?: { limit?: number },
+  options?: { limit?: number; scope?: SearchScope },
 ): SyncBriefResponse {
   const limit = Math.min(Math.max(1, options?.limit ?? 25), 100);
+  const scope = options?.scope;
   const pendingProps = engine.index.listProposals("pending").slice(0, limit).map((p) => ({
     proposal_id: p.proposal_id,
     action: p.action,
@@ -140,6 +144,7 @@ export function buildSyncBrief(
       updated_at: f.updated_at,
     }));
   const recentSelf = engine.index.listRecentSelfEngrams(limit);
+  const includeAiOps = scope === "ai-ops" || scope === "all";
 
   return {
     schema_version: "1.2.1",
@@ -148,6 +153,7 @@ export function buildSyncBrief(
     orphans,
     stale_folios: staleFolios,
     recent_self: recentSelf,
+    ...(includeAiOps ? { recent_ai_ops: engine.index.listRecentAiOpsEngrams(limit) } : {}),
   };
 }
 
@@ -200,7 +206,7 @@ export function applySyncBatch(
     const row = engine.index.getPublicEngram(item.engram_id);
     if (!row) continue;
     const before = new Set<string>(JSON.parse(String(row.tags_json ?? "[]")) as string[]);
-    const added = [...new Set(item.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))].filter((t) => !before.has(t));
+    const added = [...new Set(withoutSecrets(item.tags).map((t) => t.trim().toLowerCase()).filter(Boolean))].filter((t) => !before.has(t));
     if (added.length === 0) continue;
     engine.index.mergeEngramTags(item.engram_id, added);
     appendSyncMeta(engine.config, { type: "tags", engram_id: item.engram_id, tags: added, at: new Date().toISOString() }, engine.ledger);

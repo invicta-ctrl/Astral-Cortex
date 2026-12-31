@@ -22,8 +22,11 @@ import {
 } from "./ingest/adapters/index.js";
 import type { ExportProvider } from "./ingest/unpacker.js";
 import { runAudit } from "./ingest/audit.js";
+import { cleanKeys } from "./clean-keys.js";
+import { cloudGrants, syncCortexCloud } from "./sync/cloud.js";
 import { runGoldenEval } from "./ingest/eval-golden.js";
-import { syncCortexCloud } from "./sync/cloud.js";
+import { backfillProvenance, tagSyntheticEngrams } from "./ingest/provenance.js";
+import { backfillTitlesAndSpaces } from "./ingest/titles.js";
 import { generateDigests } from "./ingest/digest.js";
 import {
   downloadPinnedModel,
@@ -597,10 +600,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (cmd === "sync-cloud") {
-      const dryRun = args.includes("--dry-run");
-      const report = await syncCortexCloud(engine, { dryRun });
-      print(report);
+    if (cmd === "clean-keys") {
+      print(cleanKeys(engine, args.includes("--apply")));
       return;
     }
 
@@ -615,6 +616,7 @@ async function main(): Promise<void> {
       const check = engine.index.quickCheck();
       const pragmas = engine.index.getPragmaSnapshot();
       const artifactsCount = engine.index.listArtifacts(undefined, 200).length;
+      if (args.includes("--compact")) engine.index.compact();
       print({
         ok: check.ok,
         quick_check: check,
@@ -687,7 +689,41 @@ async function main(): Promise<void> {
       throw new Error(`Unknown jobs action: "${action}". Expected: status|run|download-models`);
     }
 
-    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, maintain, handoff, workspace-index, vault-audit, reorg-guard`);
+    if (cmd === "tag-synthetic") {
+      const apply = args.includes("--apply");
+      const report = tagSyntheticEngrams(engine, { apply });
+      print(report);
+      return;
+    }
+
+    if (cmd === "backfill-provenance") {
+      const apply = args.includes("--apply");
+      const report = backfillProvenance(engine, { apply });
+      print(report);
+      return;
+    }
+
+    if (cmd === "backfill-titles") {
+      const apply = args.includes("--apply");
+      const report = backfillTitlesAndSpaces(engine, { apply });
+      print(report);
+      return;
+    }
+
+    if (cmd === "grants") {
+      print(await cloudGrants(args));
+      return;
+    }
+
+    if (cmd === "sync-cloud") {
+      const dryRun = args.includes("--dry-run");
+      const report = await syncCortexCloud(engine, { dryRun, allowWithdraw: args.includes("--allow-withdraw") });
+      print(report);
+      if (!report.ok) process.exitCode = 1;
+      return;
+    }
+
+    throw new Error(`Unknown command: ${cmd}. Supported: mcp, ipc, status, home, export, restore, rebuild-index, snapshot, rebuild, verify, search, topics, ingest, ingest-hook, ingest-watch, digest, audit, eval-golden, jobs, sync-cloud, grants, clean-keys, maintain, handoff, workspace-index, vault-audit, reorg-guard, tag-synthetic, backfill-provenance, backfill-titles`);
   } finally {
     engine.close();
   }

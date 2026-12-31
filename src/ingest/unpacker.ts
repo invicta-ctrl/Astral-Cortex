@@ -10,6 +10,7 @@ import type { CortexIndex } from "../index/sqlite.js";
 import { normalizeSlug, normalizeTags, sourceTag } from "./adapters/shared.js";
 import { hasSystemReadmeFrontmatter } from "../workers/tier2-indexers.js";
 import { scrubSecrets } from "./scrubber.js";
+import { withoutSecrets } from "../secrets.js";
 
 export type ExportProvider =
   | "auto"
@@ -1374,13 +1375,13 @@ export async function ingestOfficialExport(
 
     for (const msg of normalized) {
       const convKey = msg.source_conversation_id ?? msg.title;
-      const safeConvId = sanitizeIdPart(msg.source_conversation_id ?? msg.title, "default");
+      const safeConvId = sanitizeIdPart(withoutSecrets(msg.source_conversation_id ?? msg.title), "default");
       const contentHash16 = sha256Hex16(`${msg.author_role}\n${msg.content.trim()}`);
 
       // Prepend-proof turn slot: prefer stable source_message_id, else per-conversation (role, contentHash) occurrence index
       let turnSlot: string;
       if (msg.source_message_id && msg.source_message_id.trim()) {
-        turnSlot = sanitizeIdPart(msg.source_message_id, "msg");
+        turnSlot = sanitizeIdPart(withoutSecrets(msg.source_message_id), "msg");
       } else {
         let occMap = occByConv.get(convKey);
         if (!occMap) {
@@ -1425,7 +1426,8 @@ export async function ingestOfficialExport(
       const tags = normalizeTags([
         "layer:archive-import",
         sourceTag(msg.provider),
-        ...msg.tags,
+        // Before they are put in small letters, which hides the shape of a key.
+        ...withoutSecrets(msg.tags),
       ]);
 
       const engram = ledger.append({
@@ -1433,12 +1435,12 @@ export async function ingestOfficialExport(
         shelf: "saved",
         source_platform: msg.source_platform,
         source_app: msg.source_app,
-        source_conversation_id: msg.source_conversation_id,
+        source_conversation_id: withoutSecrets(msg.source_conversation_id),
         idempotency_key: idempKey,
         title: safeTitle,
         content: bodyScrub.scrubbed,
         created_at: msg.created_at,
-        project_slug: normalizeSlug(msg.project_slug),
+        project_slug: normalizeSlug(withoutSecrets(msg.project_slug)),
         tags,
         synapses,
         redaction_summary: {
