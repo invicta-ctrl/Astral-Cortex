@@ -302,7 +302,7 @@ test("Gate 4.3: Zero-AI mode (ASTRAL_ROUTER_MODE=off) FTS5, chronological, struc
       author_role: "self",
       source_platform: "manual",
       title: "Neural Spine Topology",
-      content: "The neural spine topology connects cognitive sovereignty nodes.",
+      content: "I chose neural spine topology to preserve cognitive sovereignty nodes.",
       created_at: "2026-12-26T09:00:00Z",
       project_slug: "memoria",
       synapses: [{ target_id: aiEng.engram_id, relation: "provenance", weight: 0.9 }],

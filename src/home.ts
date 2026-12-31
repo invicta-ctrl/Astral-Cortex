@@ -1,3 +1,5 @@
+import { countWords } from "./ledger/store.js";
+import { withoutKeys } from "./ingest/scrubber.js";
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
@@ -201,6 +203,20 @@ export interface CatchUpReport {
   needs_review: string[];
 }
 
+/** A record as it may be carried: the key rule, which the program that wrote it may not have had. */
+function cleaned(e: Engram): Engram {
+  const out = withoutKeys({ ...e, content: e.content ?? "" });
+  return {
+    ...out,
+    content: e.content === null ? null : out.content,
+    word_count: e.content === null ? e.word_count : countWords(out.content),
+    redaction_summary: out.redaction_summary.secrets_scrubbed ? out.redaction_summary : e.redaction_summary,
+  };
+}
+
+/** The same record, whatever was taken out of its text since. */
+const sameHead = (a: Engram, b: Engram) => a.author_role === b.author_role && a.created_at === b.created_at && a.title === b.title;
+
 const looseKey = (e: Engram) => JSON.stringify([e.author_role, e.created_at, e.title, e.word_count]);
 const exactKey = (e: Engram) => JSON.stringify([looseKey(e), e.content]);
 
@@ -239,7 +255,9 @@ export function catchUp(oldHome: string): CatchUpReport {
         continue;
       }
       if (e.redacted) {
-        const matches = present.filter((p) => looseKey(p) === looseKey(e));
+        let matches = present.filter((p) => looseKey(p) === looseKey(e));
+        // A copy carried without its key has other words to count.
+        if (!matches.length) matches = present.filter((p) => sameHead(p, e));
         if (matches.length === 1) {
           if (!matches[0].redacted) redact(matches[0]);
         } else if (matches.length > 1) {
@@ -252,24 +270,30 @@ export function catchUp(oldHome: string): CatchUpReport {
         newIds.set(e.engram_id, already.engram_id);
         continue;
       }
+      const c = cleaned(e);
+      const carried = byExact.get(exactKey(c));
+      if (carried) {
+        newIds.set(e.engram_id, carried.engram_id);
+        continue;
+      }
       // A carried copy that was redacted here since must not come back.
-      if (present.some((p) => p.redacted && looseKey(p) === looseKey(e))) continue;
+      if (present.some((p) => p.redacted && (looseKey(p) === looseKey(e) || sameHead(p, c)))) continue;
       const added = target.append({
-        author_role: e.author_role,
-        shelf: e.shelf,
-        source_platform: e.source_platform,
-        source_app: e.source_app,
-        source_conversation_id: e.source_conversation_id,
-        idempotency_key: e.idempotency_key,
-        title: e.title,
-        content: e.content as string,
-        created_at: e.created_at,
-        private: e.private,
-        tags: e.tags,
-        project_slug: e.project_slug,
+        author_role: c.author_role,
+        shelf: c.shelf,
+        source_platform: c.source_platform,
+        source_app: c.source_app,
+        source_conversation_id: c.source_conversation_id,
+        idempotency_key: c.idempotency_key,
+        title: c.title,
+        content: c.content as string,
+        created_at: c.created_at,
+        private: c.private,
+        tags: c.tags,
+        project_slug: c.project_slug,
         version_of: e.version_of ? (newIds.get(e.version_of) ?? e.version_of) : null,
         synapses: e.synapses.map((s) => ({ ...s, target_id: newIds.get(s.target_id) ?? s.target_id })),
-        redaction_summary: e.redaction_summary,
+        redaction_summary: c.redaction_summary,
       });
       index.indexEngram(added);
       newIds.set(e.engram_id, added.engram_id);

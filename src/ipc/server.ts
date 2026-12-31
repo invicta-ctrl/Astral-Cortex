@@ -1,12 +1,14 @@
 // Owner-only Desktop <-> Cortex IPC over newline-delimited JSON-RPC 2.0 on child-process stdio.
 // Zero open localhost TCP ports. Handles owner-only proposal_approve / proposal_reject.
+import { asShown } from "../secrets.js";
 import { createInterface } from "node:readline";
 import type { CortexEngine } from "../engine.js";
 import { verifyFolioCitations } from "../folio/folio.js";
 import { makeProposalId } from "../ledger/ulid.js";
 import { enforcePlasticityGuardrails, updateHebbianWeight, type PlasticEdge } from "../math/plasticity.js";
+import { redactProperNames } from "../mcp/policy.js";
 import { appendSyncMeta } from "../workers/tier5-sync.js";
-import type { AuthorRole, FolioIntent, FolioSection, Proposal, ShelfFilter, SynapseRelation } from "../types.js";
+import type { AuthorRole, FolioIntent, FolioSection, Proposal, SearchScope, ShelfFilter, SynapseRelation } from "../types.js";
 
 const ENGRAM_ID_RE = /^eng_[0-9A-HJKMNP-TV-Z]{26}$/;
 const VALID_RELATIONS = new Set<SynapseRelation>(["authored", "provenance", "inferred"]);
@@ -30,7 +32,13 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** Every answer leaves without keys: an index filled by an earlier build can still hold some. */
 export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest, hooks?: IpcHooks): JsonRpcResponse {
+  const response = answer(engine, req, hooks);
+  return response.result === undefined ? response : { ...response, result: asShown(response.result) };
+}
+
+function answer(engine: CortexEngine, req: JsonRpcRequest, hooks?: IpcHooks): JsonRpcResponse {
   const params = req.params ?? {};
 
   try {
@@ -50,12 +58,18 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest, hook
             return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: check.errors.join("; ") } };
           }
         }
+        const personSaid = typeof params.person_said === "string"
+          ? params.person_said
+          : typeof payload.person_said === "string"
+            ? payload.person_said
+            : undefined;
         const proposal: Proposal = {
           proposal_id: makeProposalId(),
           client_id: typeof params.client_id === "string" && params.client_id.trim() ? params.client_id.trim() : "owner-desktop-ipc",
           action,
           status: "pending",
           created_at: new Date().toISOString(),
+          ...(personSaid !== undefined ? { person_said: personSaid } : {}),
           payload,
         };
         engine.index.saveProposal(proposal);
@@ -237,7 +251,90 @@ export function handleIpcRequest(engine: CortexEngine, req: JsonRpcRequest, hook
       case "spine_snapshot": {
         const shelf = (params.shelf as ShelfFilter | undefined) ?? "kept";
         const limit = typeof params.limit === "number" ? params.limit : 100;
-        return { jsonrpc: "2.0", id: req.id, result: engine.index.getSpineSnapshot(limit, shelf) };
+        const rawSnap = engine.index.getSpineSnapshot(limit, shelf);
+        const snap = engine.index.getRedactNamesOnRead()
+          ? {
+              ...rawSnap,
+              nodes: rawSnap.nodes.map((n) => ({
+                ...n,
+                title: redactProperNames(n.title),
+                display_title: n.display_title ? redactProperNames(n.display_title) : n.display_title,
+              })),
+            }
+          : rawSnap;
+        return { jsonrpc: "2.0", id: req.id, result: snap };
+      }
+
+      case "ipc_graph_nodes_page": {
+        const rawLimit = typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined;
+        const rawOffset = typeof params.offset === "number" && Number.isFinite(params.offset) ? params.offset : undefined;
+        const page = engine.index.getGraphNodesPage({
+          limit: rawLimit,
+          offset: rawOffset,
+          shelf: (params.shelf as ShelfFilter | undefined) ?? "kept",
+          scope: (params.scope as SearchScope | undefined) ?? "all",
+          space_name: typeof params.space_name === "string" ? params.space_name : undefined,
+        });
+        const result = engine.index.getRedactNamesOnRead()
+          ? {
+              ...page,
+              nodes: page.nodes.map((n) => ({
+                ...n,
+                title: typeof n.title === "string" ? redactProperNames(n.title) : n.title,
+                display_title: typeof n.display_title === "string" ? redactProperNames(n.display_title) : n.display_title,
+              })),
+            }
+          : page;
+        return { jsonrpc: "2.0", id: req.id, result };
+      }
+
+      case "ipc_read_engram": {
+        const engramId = String(params.engram_id ?? "").trim();
+        if (!ENGRAM_ID_RE.test(engramId)) {
+          return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "Invalid engram_id" } };
+        }
+        const rawRow = engine.index.getPublicEngram(engramId);
+        if (!rawRow) {
+          return { jsonrpc: "2.0", id: req.id, error: { code: -32004, message: "Engram not found, private, or redacted" } };
+        }
+        const result = engine.index.getRedactNamesOnRead()
+          ? {
+              ...rawRow,
+              title: typeof rawRow.title === "string" ? redactProperNames(rawRow.title) : rawRow.title,
+              display_title: typeof rawRow.display_title === "string" ? redactProperNames(rawRow.display_title) : rawRow.display_title,
+              content: typeof rawRow.content === "string" ? redactProperNames(rawRow.content) : rawRow.content,
+            }
+          : rawRow;
+        return { jsonrpc: "2.0", id: req.id, result };
+      }
+
+      case "ipc_search": {
+        const query = String(params.query ?? "").trim();
+        if (!query) {
+          return { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "query is required" } };
+        }
+        const redactNames = engine.index.getRedactNamesOnRead();
+        const hits = engine.index
+          .search({
+            query,
+            shelf: params.shelf as ShelfFilter | undefined,
+            scope: params.scope as SearchScope | undefined,
+            project_slug: typeof params.project_slug === "string" ? params.project_slug : undefined,
+            limit: typeof params.limit === "number" && Number.isFinite(params.limit) ? params.limit : undefined,
+            mode: params.mode === "full" ? "full" : "compact",
+          })
+          .map((h) =>
+            redactNames
+              ? {
+                  ...h,
+                  title: redactProperNames(h.title),
+                  display_title: h.display_title ? redactProperNames(h.display_title) : h.display_title,
+                  snippet: redactProperNames(h.snippet),
+                  human_delta: h.human_delta ? redactProperNames(h.human_delta) : h.human_delta,
+                }
+              : h,
+          );
+        return { jsonrpc: "2.0", id: req.id, result: { hits, count: hits.length } };
       }
 
       case "toggle_reading_off": {

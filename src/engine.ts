@@ -11,9 +11,11 @@ import { ensureCortexDirs, resolveCortexConfig } from "./config.js";
 import { assertNotMoved } from "./home.js";
 import { sha256Hex } from "./ledger/crypto.js";
 import { makeProposalId } from "./ledger/ulid.js";
-import { PartitionedLedger, type AppendEngramInput, type ChainVerificationResult } from "./ledger/store.js";
+import { PartitionedLedger, cleanedInto, type AppendEngramInput, type ChainVerificationResult } from "./ledger/store.js";
 import { CortexIndex } from "./index/sqlite.js";
-import { scrubSecrets } from "./ingest/scrubber.js";
+import { scrubSecrets, withoutKeys } from "./ingest/scrubber.js";
+import { removeSecrets, withoutSecrets } from "./secrets.js";
+import { classifyAndStoreSingleProvenance } from "./ingest/provenance.js";
 import { ingestOfficialExport, type ExportProvider, type IngestReport } from "./ingest/unpacker.js";
 import { capOtherContent, isNoiseMessage, normalizeTags, shortSessionTag, sourceTag } from "./ingest/adapters/shared.js";
 import { createOtsBatch, type MerkleBatchResult } from "./proofs/merkle.js";
@@ -54,6 +56,14 @@ export class CortexEngine {
     ensureCortexDirs(this.config);
     this.ledger = new PartitionedLedger(this.config.ledgerDir, this.config.keyRef);
     this.index = new CortexIndex(this.config.dbPath);
+    // Under the ledger's lock, so that a save waits for it (15 s at most) instead of finding the index busy (5 s).
+    if (this.index.oldLookupRowsToDrop()) {
+      try {
+        this.ledger.withWriteLock(() => this.index.dropOldLookupRows());
+      } catch (err) {
+        console.error(`Cortex: the lookup rows of an older index were not dropped; the next opening tries again: ${removeSecrets(String(err)).text}`);
+      }
+    }
     this.policy = new McpPolicyService(this.config, this.ledger, this.index, this);
   }
 
@@ -63,25 +73,79 @@ export class CortexEngine {
 
   append(input: AppendEngramInput): Engram {
     assertNotMoved(this.config.homeDir);
-    const titleScrub = scrubSecrets(input.title);
-    const bodyScrub = scrubSecrets(input.content);
-    const types = [...new Set([...titleScrub.summary.types, ...bodyScrub.summary.types])].sort();
-    const count = titleScrub.summary.secrets_scrubbed + bodyScrub.summary.secrets_scrubbed;
-
-    const engram = this.ledger.append({
-      ...input,
-      title: titleScrub.scrubbed,
-      content: bodyScrub.scrubbed,
-      redaction_summary: { secrets_scrubbed: count, types },
-    });
+    const normalizedSourceApp = typeof input.source_app === "string" ? input.source_app.trim() : input.source_app;
+    const normalizedTags = input.tags ? input.tags.map((t) => t.trim()).filter(Boolean) : undefined;
+    const engram = this.ledger.append(withoutKeys({ ...input, source_app: normalizedSourceApp, ...(normalizedTags ? { tags: normalizedTags } : {}) }));
     this.index.indexEngram(engram);
+    // Live provenance classification & shingle indexing (skips private/redacted/system readmes).
+    if (!engram.private && !engram.redacted && (engram.author_role === "self" || engram.author_role === "ai")) {
+      try {
+        this.index.withTransaction(() => classifyAndStoreSingleProvenance(this.index, engram));
+      } catch (err) {
+        // The record is saved and indexed: telling the caller it failed would have it saved again.
+        console.error(`Cortex: the origin of ${engram.engram_id} was not recorded (backfill-provenance does it): ${removeSecrets(String(err)).text}`);
+      }
+    }
     return engram;
+  }
+
+  /**
+   * Puts a cleaned copy in the place of each of these records and redacts it, a partition at a time, in the ledger first
+   * and then in the index. `finishCleaning` puts the index right if this stops between the two.
+   */
+  replaceCleaned(ids: ReadonlySet<string>): number {
+    assertNotMoved(this.config.homeDir);
+    const originals: Engram[] = [];
+    for (const role of ["self", "ai", "other"] as const) {
+      const { copies, redacted } = this.ledger.replaceCleaned(role, ids, (old) => withoutKeys({
+        author_role: old.author_role,
+        shelf: old.shelf,
+        source_platform: old.source_platform,
+        source_app: old.source_app,
+        source_conversation_id: old.source_conversation_id,
+        created_at: old.created_at,
+        private: old.private,
+        title: old.title,
+        content: old.content!,
+        tags: old.tags,
+        project_slug: old.project_slug,
+        synapses: old.synapses,
+      }));
+      for (const e of copies) this.index.indexEngram(e);
+      originals.push(...redacted);
+    }
+    // Before the originals are forgotten, which drops their bonds.
+    this.index.repoint(cleanedInto(originals.length ? this.ledger.readAll() : []));
+    for (const e of originals) this.forget(e);
+    return originals.length;
+  }
+
+  /** What the ledger has redacted and the index still shows, or a cleaned copy the index does not have yet. */
+  finishCleaning(): number {
+    const records = this.ledger.readAll();
+    const marks = this.index.listRecordMarks();
+    const gone = new Set(records.filter((e) => e.redacted).map((e) => e.engram_id));
+    const missing = records.filter((e) => !marks.has(e.engram_id) && !e.redacted && e.version_of && gone.has(e.version_of));
+    const shown = records.filter((e) => e.redacted && marks.get(e.engram_id)?.redacted === false);
+    for (const e of missing) this.index.indexEngram(e);
+    this.index.repoint(cleanedInto(records));
+    for (const e of shown) this.forget(e);
+    return missing.length + shown.length;
+  }
+
+  private forget(redacted: Engram): void {
+    this.index.markRedacted(redacted.engram_id);
+    // A header cleaned of a key replaces the one the index holds.
+    if (redacted.crypto.scrubbed_hash) this.index.indexEngram(redacted);
   }
 
   redact(engramId: string): Engram {
     assertNotMoved(this.config.homeDir);
     const updated = this.ledger.redact(engramId);
-    this.index.markRedacted(engramId);
+    this.forget(updated);
+    // Redacting a note on purpose takes the cleaned copy that stands for it too.
+    const copy = updated.crypto.cleaned_into;
+    if (copy && this.ledger.getById(copy)?.redacted === false) this.redact(copy);
     return updated;
   }
 
@@ -192,7 +256,7 @@ export class CortexEngine {
       const staleFolios = Math.max(freshBefore, extraStale);
 
       // Stage a cited HITL Folio update Proposal without touching any Folio .md file on disk
-      const targetFolioSlug = (input.project_slug ?? input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "research";
+      const targetFolioSlug = (input.project_slug ?? withoutSecrets(input.title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "research";
       const proposal: Proposal = {
         proposal_id: makeProposalId(),
         client_id: clientId,
@@ -247,7 +311,21 @@ export class CortexEngine {
     ingested_ids: string[];
     skipped_duplicates: number;
     secrets_scrubbed: number;
+    skipped?: boolean;
   } {
+    if (process.env.ASTRAL_CORTEX_SKIP_INGEST === "1") {
+      return {
+        session_id: input.session_id,
+        shelf: "saved",
+        ingested_ids: [],
+        skipped_duplicates: 0,
+        secrets_scrubbed: 0,
+        skipped: true,
+      };
+    }
+
+    // Its names go into tags and the duplicate key as well as into records.
+    input = { ...input, ...withoutSecrets({ session_id: input.session_id, source_app: input.source_app, parent_session_id: input.parent_session_id, project_slug: input.project_slug }) };
     const platform = input.source_platform ?? mapSourceAppToPlatform(input.source_app);
     const ingestedIds: string[] = [];
     let skippedDuplicates = 0;
@@ -266,7 +344,6 @@ export class CortexEngine {
     const sorted = [...input.turns].sort((a, b) => a.turn_index - b.turn_index);
     const sessTag = shortSessionTag(input.session_id);
     const srcTag = sourceTag(input.source_app);
-
     this.ledger.withWriteLock(() => {
       this.index.withTransaction(() => {
         for (const turn of sorted) {
@@ -316,6 +393,7 @@ export class CortexEngine {
             ...(turn.tags ?? []),
             srcTag,
             sessTag,
+            `turn:${turn.turn_index}`,
           ]);
 
           const eng = this.append({
@@ -325,6 +403,7 @@ export class CortexEngine {
             source_app: input.source_app,
             source_conversation_id: input.session_id,
             idempotency_key: idempKey,
+            // No words here: a turn's shown title is made from its own words when it is indexed.
             title: `${input.source_app} session ${input.session_id} #${turn.turn_index}`,
             content: normalizedContent,
             created_at: turn.occurred_at,
@@ -355,6 +434,8 @@ export class CortexEngine {
    */
   registerArtifact(input: RegisterArtifactInput): RegisterArtifactResult {
     assertNotMoved(this.config.homeDir);
+    // Cleaned first of all: what follows lowercases, hashes and writes the index, past the ledger's own cleaning.
+    input = withoutSecrets(input);
     const slug = (input.project_slug || "general")
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, "-")
@@ -362,7 +443,8 @@ export class CortexEngine {
       .slice(0, 64) || "general";
     const loc = scrubSecrets(input.location.trim()).scrubbed.slice(0, 260);
     const locHash = sha256Hex(loc.toLowerCase()).slice(0, 16);
-    const contentSha = (input.sha256?.trim().toLowerCase() || sha256Hex(loc)).slice(0, 64);
+    const given = input.sha256?.trim().toLowerCase() ?? "";
+    const contentSha = (/^[0-9a-f]{1,64}$/.test(given) ? given : sha256Hex(loc)).slice(0, 64);
     const cleanSummary = scrubSecrets(input.summary.trim().replace(/\s+/g, " ")).scrubbed.slice(0, 420);
     const compactMeta: Record<string, unknown> = {};
     if (input.meta && typeof input.meta === "object") {
@@ -380,11 +462,12 @@ export class CortexEngine {
       summary: cleanSummary,
       ...(Object.keys(compactMeta).length ? { meta: compactMeta } : {}),
     };
-    let cardText = JSON.stringify(cardObj);
+    // The whole card once more: a key can also be the name of a field.
+    let cardText = removeSecrets(JSON.stringify(cardObj)).text;
     if (Buffer.byteLength(cardText, "utf8") > ARTIFACT_MAX_BYTES) {
       cardObj.summary = cleanSummary.slice(0, 180);
       delete (cardObj as Record<string, unknown>).meta;
-      cardText = JSON.stringify(cardObj).slice(0, ARTIFACT_MAX_BYTES);
+      cardText = removeSecrets(JSON.stringify(cardObj)).text.slice(0, ARTIFACT_MAX_BYTES);
     }
 
     const title = `[Artifact:${input.artifact_type}] ${loc.split(/[\\/]/).pop() || loc}`.slice(0, 140);

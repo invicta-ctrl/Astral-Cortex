@@ -1,3 +1,4 @@
+import { withoutSecrets } from "../../secrets.js";
 import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
@@ -41,6 +42,7 @@ export interface ImportDropReport {
   turns_ingested: number;
   skipped_duplicates: number;
   secrets_scrubbed: number;
+  skipped?: boolean;
   errors: string[];
 }
 
@@ -55,6 +57,7 @@ export interface WatchReport {
   source: WatchSourceFilter;
   dry_run: boolean;
   lock_busy?: boolean;
+  skipped?: boolean;
   files_scanned: number;
   files_unchanged: number;
   files_parsed: number;
@@ -125,7 +128,7 @@ export function sweepArtifactsDir(engine: CortexEngine, artifactsDir: string, st
       const artifactType = classifyArtifactExt(ext);
       const rel = full.slice(artifactsDir.length).replace(/^[\\/]+/, "").replace(/\\/g, "/");
       const firstSeg = rel.includes("/") ? rel.split("/")[0]! : "general";
-      const projectSlug = firstSeg.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
+      const projectSlug = withoutSecrets(firstSeg).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
       const hash = createHash("sha256");
       let summary = `${basename(full)} (${st.size} bytes)`;
       const meta: Record<string, unknown> = { bytes: st.size, ext: ext.toLowerCase() };
@@ -366,6 +369,10 @@ export async function sweepImportDropFolders(
     errors: [],
   };
 
+  if (process.env.ASTRAL_CORTEX_SKIP_INGEST === "1") {
+    return { ...out, skipped: true };
+  }
+
   if (!dryRun && !acquireLock(lockPath)) {
     out.errors.push("Another ingest-watch instance is already running.");
     return out;
@@ -459,6 +466,10 @@ export function runIngestWatch(engine: CortexEngine, options: WatchOptions = {})
     secrets_scrubbed: 0,
     errors: [],
   };
+
+  if (process.env.ASTRAL_CORTEX_SKIP_INGEST === "1") {
+    return { ...report, skipped: true };
+  }
 
   if (!dryRun && !acquireLock(lockPath)) {
     report.lock_busy = true;

@@ -46,10 +46,13 @@ jobs:
       - name: Tracked-file secret, PII & forbidden-path audit
         run: |
           set -euo pipefail
-          BAD_FILES=$(git ls-files | grep -E '(^|/)\.env|\.env$|cloudflared.*\.yml$|\.sqlite' || true)
+          # grep and git grep answer 1 when they find nothing. Any other answer is a failed scan and fails the job.
+          FILES=$(git ls-files)
+          BAD_FILES=$(grep -E '(^|/)\.env|\.env$|cloudflared.*\.yml$|\.sqlite' <<<"$FILES") || [ $? -eq 1 ]
           if [ -n "$BAD_FILES" ]; then echo "FAIL: $BAD_FILES"; exit 1; fi
-          BAD_CONTENT=$(git grep -n -E '[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9]{20}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json' -- ':!.github/workflows/ci.yml' ':!tests/*' || true)
-          if [ -n "$BAD_CONTENT" ]; then echo "FAIL: $BAD_CONTENT"; exit 1; fi
+          BAD_CONTENT=$(git grep -n -E '[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9]{20}|sk-(ant-|proj-)?[A-Za-z0-9_-]{32,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json' -- ':!.github/workflows/ci.yml' ':!tests/*') || [ $? -eq 1 ]
+          # File and line only: the matched text must not reach the log.
+          if [ -n "$BAD_CONTENT" ]; then echo "FAIL:"; cut -d: -f1,2 <<<"$BAD_CONTENT"; exit 1; fi
           echo "PASS: 0 forbidden files, 0 secret/PII matches"
 
       - name: Lint GitHub Actions workflows with zizmor

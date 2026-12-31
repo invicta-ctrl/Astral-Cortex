@@ -46,7 +46,8 @@ export function persistSyncMetaRows(
     else enCount++;
 
     const slugScrub = c.project_slug ? scrubSecrets(c.project_slug) : null;
-    const safeSlug = slugScrub && slugScrub.summary.secrets_scrubbed === 0 ? normalizeSlug(slugScrub.scrubbed) : null;
+    // A project name that held a key, taken out now or when it was saved, is no project name.
+    const safeSlug = slugScrub && slugScrub.summary.secrets_scrubbed === 0 && !/key[ -]removed/i.test(slugScrub.scrubbed) ? normalizeSlug(slugScrub.scrubbed) : null;
     const safeTags = p.tags.map((t) => scrubSecrets(t).scrubbed);
 
     const row: SyncMetaRow = {

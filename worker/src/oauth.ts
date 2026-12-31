@@ -1,10 +1,12 @@
 // Cloudflare-Workers-safe OAuth 2.1 + GitHub Device Flow (stateless HMAC + Web Crypto AES-256-GCM).
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { GrantStore } from "./grants";
 
 const MAX_BODY = 16 * 1024;
 const CODE_SECONDS = 60;
 const ACCESS_SECONDS = 3600;
-const REFRESH_SECONDS = 90 * 86400;
+/** A refresh token lasts this long, and each use hands out a new one: thirty days without use end the connection. */
+const REFRESH_SECONDS = 30 * 86400;
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 const GRANTS = ["authorization_code", "refresh_token"];
 const RESOURCE_METADATA = "/.well-known/oauth-protected-resource";
@@ -37,6 +39,8 @@ type Payload = {
   exp?: number;
   uris?: string[]; auth?: string; name?: string;
   cid?: string; uri?: string; aud?: string; challenge?: string; jti?: string;
+  /** The grant an access or refresh token belongs to. */
+  gid?: string;
 };
 
 const CORS = {
@@ -103,6 +107,8 @@ async function readBody(request: Request, maxBytes: number): Promise<{ text: str
 }
 
 export function createWorkerOAuth(opts: {
+  /** Without it no token is issued or accepted. */
+  grants?: GrantStore;
   token: string;
   publicHost: string;
   resourceName: string;
@@ -112,7 +118,7 @@ export function createWorkerOAuth(opts: {
   now?: () => number;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }) {
-  const { token, publicHost, resourceName, keyPrefix, tokenLabel, github, now = Date.now, fetch: send = globalThis.fetch } = opts;
+  const { token, publicHost, resourceName, keyPrefix, tokenLabel, github, grants, now = Date.now, fetch: send = globalThis.fetch } = opts;
   const page = (body: string, status = 200, withScript = false) => new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
       `<title>${escapeHtml(resourceName)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:10vh auto;padding:0 1rem}` +
@@ -458,6 +464,7 @@ export function createWorkerOAuth(opts: {
     const isCode = grant === "authorization_code";
     const resource = `${origin}/mcp`;
     let aud = resource;
+    let gid: string;
 
     if (isCode) {
       const code = unseal(params.get("code"), "code");
@@ -471,19 +478,24 @@ export function createWorkerOAuth(opts: {
       if (reqRes && validResource(origin, reqRes) !== code.aud) return fail("invalid_target");
       usedCodes.set(code.jti!, code.exp!);
       aud = code.aud!;
+      // One grant for each approval: the code's own ID, so that it cannot be exchanged twice.
+      gid = code.jti!;
+      if (!grants || !(await grants.add(gid, client.name || new URL(code.uri!).hostname, seconds()))) return fail("invalid_grant");
     } else {
       const refresh = unseal(params.get("refresh_token"), "refresh");
       if (!refresh || refresh.cid !== clientId) return fail("invalid_grant");
       const reqRes = params.get("resource");
       if (reqRes && validResource(origin, reqRes) !== refresh.aud) return fail("invalid_target");
       aud = refresh.aud!;
+      gid = refresh.gid ?? "";
+      if (!gid || !grants || !(await grants.live(gid, seconds()))) return fail("invalid_grant");
     }
 
     return json({
-      access_token: seal({ t: "access", cid: clientId!, aud, exp: seconds() + ACCESS_SECONDS }),
+      access_token: seal({ t: "access", cid: clientId!, aud, gid, exp: seconds() + ACCESS_SECONDS }),
       token_type: "Bearer",
       expires_in: ACCESS_SECONDS,
-      refresh_token: seal({ t: "refresh", cid: clientId!, aud, exp: seconds() + REFRESH_SECONDS }),
+      refresh_token: seal({ t: "refresh", cid: clientId!, aud, gid, exp: seconds() + REFRESH_SECONDS }),
     });
   }
 
@@ -522,12 +534,13 @@ export function createWorkerOAuth(opts: {
     return path === "/authorize" ? authorize(request, origin) : exchange(request, origin);
   }
 
-  function guard(request: Request) {
+  /** Only an app with a grant gets in. The long-lived token is for the PC's sync and for managing grants alone. */
+  async function guard(request: Request) {
     const sent = /^Bearer +(.+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
-    if (sent && timingSafeSame(sent, token)) return;
     const origin = originOf(request);
-    const tokAud = sent ? unseal(sent, "access")?.aud : undefined;
-    if (origin && (tokAud === `${origin}/mcp` || tokAud === origin)) return;
+    const access = sent ? unseal(sent, "access") : undefined;
+    const meant = access && origin && (access.aud === `${origin}/mcp` || access.aud === origin);
+    if (meant && access.gid && grants && (await grants.live(access.gid, seconds()))) return;
     const reqPath = new URL(request.url).pathname;
     const metaSuffix = reqPath === "/mcp" ? "/mcp" : "";
     const challenge = [

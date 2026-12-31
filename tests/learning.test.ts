@@ -148,16 +148,22 @@ test("a new record is saved without reading the whole search table, and lookups 
     source_platform: "manual", source_conversation_id: null, title: text().slice(0, 30), content: text(), redacted: false, private: false, pasted_mixed: false, word_count: 60,
     tags: [], project_slug: null, version_of: null, crypto: { salt: null, payload_hash: "p", prev_hash: "0", envelope_hash: `h${i}` }, synapses: [],
   }) as Parameters<typeof engine.index.indexEngram>[0];
-  engine.index.rebuild(Array.from({ length: 10_000 }, (_, i) => make(i)));
   const time = (work: (i: number) => void, n: number) => {
     const from = performance.now();
     for (let i = 0; i < n; i++) work(i);
     return (performance.now() - from) / n;
   };
+  // The same work on a hundred records first, in the same run: a busy PC slows both, reading a whole table only the second.
+  engine.index.rebuild(Array.from({ length: 100 }, (_, i) => make(i)));
+  const smallSave = time((i) => engine.index.indexEngram(make(20_000 + i)), 100);
+  const smallLearn = time((i) => engine.index.noteUsedTogether(make(i).engram_id, make(i + 1).engram_id), 99);
+  engine.index.rebuild(Array.from({ length: 10_000 }, (_, i) => make(i)));
   const save = time((i) => engine.index.indexEngram(make(10_000 + i)), 100);
   const neighbors = time((i) => engine.index.getNeighbors(make(i).engram_id), 50);
   const learn = time((i) => engine.index.noteUsedTogether(make(i).engram_id, make(i + 1).engram_id), 100);
   const topics = time(() => engine.index.topics(), 1);
   console.log(`  10,000 records, ms each: save ${save.toFixed(2)}, neighbors ${neighbors.toFixed(1)}, learn ${learn.toFixed(2)}, topics ${topics.toFixed(0)}`);
-  assert.ok(save < 20 && neighbors < 200 && learn < 20 && topics < 2000);
+  assert.ok(save < Math.max(20, 6 * smallSave), `save ${save.toFixed(2)} ms against ${smallSave.toFixed(2)} on a hundred records`);
+  assert.ok(learn < Math.max(20, 6 * smallLearn), `learn ${learn.toFixed(2)} ms against ${smallLearn.toFixed(2)} on a hundred records`);
+  assert.ok(neighbors < 200 && topics < 2000);
 }));

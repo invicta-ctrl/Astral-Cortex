@@ -56,3 +56,12 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pulled ON sync_outbox(pulled, id);
+
+-- One row for each app or device the owner approved (worker/src/grants.ts). Revoking it ends its tokens at once.
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used INTEGER NOT NULL,
+  revoked_at INTEGER
+);

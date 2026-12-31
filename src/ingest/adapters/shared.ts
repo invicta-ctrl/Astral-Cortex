@@ -1,6 +1,8 @@
+import { removeSecrets, withoutSecrets } from "../../secrets.js";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve, win32 } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeCwdToProject } from "../../brain-meta/spaces.js";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const BASE64_DATA_URI_RE = /data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{64,}/gi;
@@ -82,6 +84,8 @@ function loadRouterProjects(projectsJsonPath?: string): Array<{ slug: string; no
 
 export function normalizeSlug(raw: string | null | undefined): string | null {
   if (!raw) return null;
+  // A name that holds a key is no name: cleaned before it is put in small letters, which would hide the key's shape.
+  if (removeSecrets(raw).removed.length || /\[key removed:/.test(raw)) return null;
   const cleaned = raw
     .trim()
     .toLowerCase()
@@ -100,12 +104,11 @@ export function deriveProjectSlug(cwd?: string | null, projectsJsonPath?: string
       return entry.slug;
     }
   }
-  const base = win32.basename(cwd.replace(/[\\/]+$/, ""));
-  return normalizeSlug(base);
+  return normalizeCwdToProject(cwd);
 }
 
 export function shortSessionTag(sessionId: string): string {
-  const clean = sessionId
+  const clean = withoutSecrets(sessionId)
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -229,7 +232,7 @@ export function resolveAccountRoots(options: {
 }
 
 export function sourceTag(sourceApp: string): string {
-  const clean = sourceApp
+  const clean = withoutSecrets(sourceApp)
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -268,6 +271,21 @@ export function stripXmlEnvelopes(text: string): string {
       .replace(/<\/?USER_REQUEST>/gi, "");
   }
   return stripBase64AndBinary(out).trim();
+}
+
+const SYSTEM_EVENT_ENVELOPE_RE =
+  /<(?:system-reminder|task-notification|agent-message|cross-session-message|relay)(?:\s[^>]*)?>/i;
+const SYSTEM_NOTIFICATION_MARKER_RE = /\[SYSTEM NOTIFICATION(?:\b[^\]]*\])/i;
+const SYSTEM_NOTIFICATION_OPEN_RE = /\[SYSTEM NOTIFICATION(?:\s*[:\]\-]|$)/i;
+
+/** Detects injected system/agent event envelopes (including mid-line or unclosed tags) in user-role lines. */
+export function isSystemEventEnvelope(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return (
+    SYSTEM_EVENT_ENVELOPE_RE.test(text) ||
+    SYSTEM_NOTIFICATION_MARKER_RE.test(text) ||
+    SYSTEM_NOTIFICATION_OPEN_RE.test(text)
+  );
 }
 
 export function isNoiseMessage(text: string | null | undefined): boolean {

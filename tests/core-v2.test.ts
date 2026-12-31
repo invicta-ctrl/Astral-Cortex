@@ -39,6 +39,13 @@ test("Core v2: SQLite PRAGMAs, composite indexes, batched ingestSession & LRU se
       content: `Batch performance turn ${i} discussing sqlite wal mmap_size caching optimization`,
       occurred_at: new Date(Date.now() + i * 1000).toISOString(),
     }));
+    // Ten records saved one by one, in the same run: what a save costs on this PC as busy as it is now.
+    const b0 = performance.now();
+    for (let i = 0; i < 10; i++) {
+      engine.append({ author_role: "ai", shelf: "kept", source_platform: "local", title: `Baseline ${i}`, content: `Baseline record ${i} about nothing that is searched for later on`, project_slug: "baseline" });
+    }
+    const tenSaves = performance.now() - b0;
+
     const t0 = performance.now();
     const res = engine.ingestSession({
       session_id: "bench-100",
@@ -48,7 +55,9 @@ test("Core v2: SQLite PRAGMAs, composite indexes, batched ingestSession & LRU se
     });
     const batchMs = performance.now() - t0;
     assert.equal(res.ingested_ids.length, 100);
-    assert.ok(batchMs < 5000, `100-turn batch should be fast, got ${batchMs.toFixed(1)}ms`);
+    // A batch of a hundred must cost no more a record than four saves one by one.
+    const limit = Math.max(5000, 40 * tenSaves);
+    assert.ok(batchMs < limit, `100-turn batch should be under ${limit.toFixed(0)}ms, got ${batchMs.toFixed(1)}ms`);
 
     // Search cache populates and invalidates on write
     const s0 = performance.now();

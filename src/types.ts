@@ -5,6 +5,8 @@ export type SourcePlatform = "chatgpt" | "claude" | "gemini" | "local" | "memori
 export type SynapseRelation = "authored" | "provenance" | "inferred";
 export type RouterMode = "auto" | "local" | "off";
 export type PermissionTier = "read" | "suggest" | "write";
+export type SearchScope = "personal" | "ai-ops" | "all";
+export type DestinationStatus = "local" | "approved" | "needs_approval" | "disabled";
 
 export type FolioIntent =
   | "decision"
@@ -33,6 +35,10 @@ export interface EngramCrypto {
   payload_hash: string;
   prev_hash: string;
   envelope_hash: string;
+  /** Set when redaction took keys out of the header: it seals the cleaned one, and `envelope_hash` stays for the link. */
+  scrubbed_hash?: string;
+  /** Set on a record `clean-keys` replaced: the copy that stands for it. One the owner redacted has none. */
+  cleaned_into?: string;
   merkle_batch_id?: string | null;
   ots_proof_path?: string | null;
 }
@@ -122,11 +128,20 @@ export interface SpineSnapshotResponse {
 export interface GraphNode {
   engram_id: string;
   title: string;
+  display_title?: string;
+  space_name?: string;
+  subproject?: string | null;
   author_role: AuthorRole;
   created_at: string;
   project_slug: string | null;
   spine_order: number;
   branch_depth: number;
+  lobe?: string;
+  region?: string;
+  slot_index?: number;
+  nerve?: string | null;
+  murray_flow?: number;
+  open_loop_bucket?: string;
 }
 
 export interface GraphEdge {
@@ -134,6 +149,8 @@ export interface GraphEdge {
   target_id: string;
   relation: SynapseRelation;
   weight: number;
+  murray_flow?: number;
+  tract_id?: string;
 }
 
 export interface Proposal {
@@ -144,6 +161,7 @@ export interface Proposal {
   created_at: string;
   decision_note?: string | null;
   decided_at?: string | null;
+  person_said?: string | null;
   payload: Record<string, unknown>;
 }
 
@@ -156,6 +174,7 @@ export interface AuditEntry {
   allowed: boolean;
   reason: string;
   returned_ids: string[];
+  destination_status?: DestinationStatus;
 }
 
 export interface SaveResearchInput {
