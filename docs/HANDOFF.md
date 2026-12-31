@@ -1,5 +1,57 @@
 # Handoff
 
+## 2026-12-31, 15:50 (Asia/Manila): Claude Code goes on from here
+
+Newest section: it wins over the ones below. The owner, 15:34: "Stop all work and update handoff files. Claude code will continue instead". Nothing of the session that stopped is running. This file is on `docs/handoff-2026-12-31`, which is pull request 9's branch with this section added. Private details are in `ai-sessions/handoffs/` beside the repositories.
+
+### Live and installed
+
+- **`main` is `0d2e2c2`.** It has no guard, no cards and no importer window. Nothing was merged, deployed, or run on live records or the live database in this stretch.
+- **Astral Brain runs an installed copy** of `feat/brain-ipc-pages` `bf9b4d8` (`build-20261231033129777`, both starts), put in on 2026-12-31 at 11:31.
+- The main checkout stands on `feat/backend-gaps-provenance` `0f9dfd4` and belongs to another writer. Do not edit or build there.
+
+### Branches
+
+Local unless it says pushed. **Before any push:** older local commits carry a private address as author. Give them the noreply address first, or put the change on a pushed branch as one commit, as pull request 9 did. Do not change this repository's shared git settings.
+
+| Branch, worktree | Commit | State |
+|---|---|---|
+| Pull request 9, `fix/cloud-mirror-guard` (pushed) | `446951c`, the same files as `c62d80d` in `worktrees/leak-guard` | Draft, checks green, a separate reviewer said "GO". **Waits for the owner's yes** |
+| `feat/cards-and-access`, `worktrees/cards` | `8ecfc24` | Complete. 187 Node and 25 Worker tests pass; the reviewer (Opus) said "GO" on this commit. Built on pull request 9 |
+| `feat/import-notes`, `worktrees/import` (its branch before the next row) | `bb8a63c` | The importer's reading part, with the cards. The last full run had one failing test, a test that imported as private by default; it was put right and its file and `import.test` pass (23). The full run was not repeated. Not reviewed |
+| `feat/import-window`, `worktrees/import` | `96af749`, marked WIP | `feat/import-notes` joined with `feat/brain-ipc-pages`. Typecheck clean. **Tests not run after the last edit.** In the run before it `brain-ipc.test` failed, because main's older `ipc_graph_nodes_page`, `ipc_read_engram` and `ipc_search` answered first; they were then taken out of `src/ipc/server.ts`. Run everything first |
+| `feat/brain-ipc-pages`, `worktrees/brain-pages` | `bf9b4d8` | Reviewed and installed |
+
+Every worktree named here is clean. `feat/self-learning` and the main checkout have changes of others.
+
+### Next, in this order
+
+1. **Cards and private notes.** Memoria's side is its pull request 64. The rule, one line each: imported chats and notes and anything over 64 KB stay, one card goes for each; a note that is private, a person's or redacted closes its card, and closes an older open copy of the same words too. When a run would take back more than ten things it stops and asks; what was redacted goes in any case, and private copies if there are ten or fewer. **Not built:** sending the cards to Memoria. `buildCards` in `src/sync/cards.ts` makes them; Astral Brain's owner start has to hand them over.
+2. **The importer.** `ingestOfficialExport` reads .zip, .rar, .json, .html, .md and .txt from ChatGPT, Claude, Gemini, Grok, DeepSeek, Perplexity and Google Takeout, with a dry run of counts, one tag a batch, `unimport`, and a stopped run that goes on. Planned and not written:
+   - A start of its own, `src/ipc-import.ts`: one JSON request in, progress lines out, a receipt at the end; preview, import and undo. Closing its input stops it between two conversations. It needs an `onProgress` and a `signal` in `IngestExportOptions`, and a pause between conversations, since the loop never lets go today.
+   - `scripts/install-read-only.mjs` copies no packages. This start needs `yauzl`, `pend` and `node-unrar-js` (and what they need). The owner start must go on loading the importer only when asked (`engine.ingest`).
+   - Entries over 50 MB are turned away today; a large ChatGPT export may be more.
+   - **Records are private unless asked otherwise, and then no card goes.** The owner's rule wants cards for imports, so the window should ask, with cards as its first choice.
+   - The window itself, in Astral Brain, with the path checked in Rust.
+3. **Pull request 9 and going live.** Each step needs the owner's explicit yes. The order is in `ai-sessions/handoffs/cortex-cloud-guard.md` and "Going live" below: merge (assistants lose cloud access here), dry run from another folder and read its lists, build the live `dist`, add the `grants` table (**the switch**), sync, connect the assistants again. **Before anything, look whether the cloud sync runs now, and from which `dist`.** Never send from the old build.
+4. **Tags, topic names and data.** A plan first. `clean-keys --apply`, backfills and anything else on live records need the owner's yes.
+
+### The owner's rules that hold
+
+- Private notes go up only when all three are true: the key filter is **live**, the PC's sync-queue fix has passed review, and access can be ended app by app. The last two are built and reviewed. So `PRIVATE_STAYS` stays `true` until pull request 9 is live and the owner says so.
+- Never sent: keys, passwords, tokens, redacted records, raw logs of tool calls.
+- No tag, release, installer, rewrite of history, new package or change of GitHub's settings without his yes.
+- One writer; a separate reviewer reads each finished slice. This repository is public: no keys, note contents, addresses or personal paths.
+
+### Not tried
+
+- Cards, `clean-keys` and the importer on real records. The Worker of this branch on Cloudflare.
+- Known and small: an imported chat that `clean-keys` replaced before `8ecfc24`, and that was marked private only afterwards, would count as open. `clean-keys --apply` has never been run on real records.
+
+### Build and test
+
+In a worktree without packages of its own: `node ../../node_modules/typescript/bin/tsc`, then `node --test --test-concurrency=4 dist/tests/*.test.js`, and `bun test ./worker/worker.test.ts` for the Worker, about 45 seconds in all. Close programs that load the PC first: some tests measure time.
+
 ## Cloud mirror guard (branch `fix/cloud-leak-guard`, 2026-12-30)
 
 Local commits, not pushed, not in `main`. **The old code still syncs:** since the afternoon of 2026-12-30 `astral-watchdog.mjs` (in `mcps`) runs `ingest-watch` and `sync-cloud` from the live `dist` every 15 minutes, so the disabled ingest task stops nothing. The join with the new `main`, and a go-live order that allows for the watchdog, are in `ai-sessions/handoffs/cortex-cloud-guard.md`; where that file and "Going live" below differ, that file is newer.
